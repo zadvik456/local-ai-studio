@@ -670,7 +670,7 @@ export default function TextToSpeech({
               {isPreviewing ? <LoaderCircle className="progress-spinner" size={14} /> : <Play size={14} />}
               <span>{isPreviewing ? `Generating… ${previewElapsed}s` : selectedUploadedVoice ? "Play clip" : "Preview voice"}</span>
             </button>
-            <label className="speech-label">
+            <label className="speech-label" style={{ flex: "1 1 130px", minWidth: 130 }}>
               Speed
               <input
                 className="m3-input"
@@ -681,7 +681,7 @@ export default function TextToSpeech({
                 onChange={(event) => updateTtsSetting("speed", Number(event.target.value) || 1)}
               />
             </label>
-            <label className="speech-label">
+            <label className="speech-label" style={{ flex: "1 1 150px", minWidth: 150 }}>
               Device
               <select className="m3-input" value={ttsSettings?.device || "cpu"} onChange={(event) => updateTtsSetting("device", event.target.value)}>
                 {deviceOptions.map((d) => (
