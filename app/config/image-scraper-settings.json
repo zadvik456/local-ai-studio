@@ -1,0 +1,65 @@
+{
+  "providers": {
+    "img-realbooru": {
+      "enabled": true,
+      "weight": 50
+    },
+    "img-jizzbunker": {
+      "enabled": true,
+      "weight": 50
+    },
+    "img-hdzog": {
+      "enabled": true,
+      "weight": 83
+    },
+    "img-gotporn": {
+      "enabled": true,
+      "weight": 74
+    },
+    "img-wankoz": {
+      "enabled": true,
+      "weight": 55
+    },
+    "img-porntrex": {
+      "enabled": true,
+      "weight": 52
+    },
+    "img-hclips": {
+      "enabled": true,
+      "weight": 27
+    },
+    "img-smutty": {
+      "enabled": true,
+      "weight": 54
+    },
+    "img-porndig": {
+      "enabled": true,
+      "weight": 75
+    },
+    "img-porn300": {
+      "enabled": true,
+      "weight": 49
+    },
+    "img-tnaflix": {
+      "enabled": true,
+      "weight": 32
+    },
+    "img-youjizz": {
+      "enabled": true,
+      "weight": 50
+    },
+    "img-gelbooru": {
+      "enabled": true,
+      "weight": 2
+    },
+    "img-redtube": {
+      "enabled": true,
+      "weight": 18
+    },
+    "img-spankbang": {
+      "enabled": true,
+      "weight": 9
+    }
+  },
+  "customProviders": []
+}

@@ -1,0 +1,42 @@
+{
+  "version": "1.0.0",
+  "backends": {
+    "image": {
+      "linux": {
+        "cpu": "app/backend/linux/cpu/sd-server-cpu",
+        "vulkan": "app/backend/linux/vulkan/sd-server-vulkan",
+        "rocm": "app/backend/linux/rocm/sd-server-rocm",
+        "cuda": "app/backend/linux/cuda/sd-server-cuda"
+      },
+      "win32": {
+        "cpu": "app/backend/win/cpu/sd-cpu.exe",
+        "vulkan": "app/backend/win/vulkan/sd-vulkan.exe",
+        "cuda": "app/backend/win/cuda/sd-cuda.exe"
+      },
+      "darwin": {
+        "metal": "app/backend/mac/sd",
+        "cpu": "app/backend/mac/sd"
+      }
+    },
+    "llm": {
+      "linux": {
+        "cpu": "app/llm-backend/linux/cpu/llama-server",
+        "vulkan": "app/llm-backend/linux/vulkan/llama-server",
+        "rocm": "app/llm-backend/linux/rocm/llama-server",
+        "sycl": "app/llm-backend/linux/sycl/llama-server",
+        "cuda": "app/llm-backend/linux/cuda/llama-server"
+      },
+      "win32": {
+        "cpu": "app/llm-backend/win/cpu/llama-server.exe",
+        "vulkan": "app/llm-backend/win/vulkan/llama-server.exe",
+        "hip": "app/llm-backend/win/hip/llama-server.exe",
+        "sycl": "app/llm-backend/win/sycl/llama-server.exe",
+        "cuda": "app/llm-backend/win/cuda/llama-server.exe"
+      },
+      "darwin": {
+        "metal": "app/llm-backend/mac/arm64/llama-server",
+        "cpu": "app/llm-backend/mac/x64/llama-server"
+      }
+    }
+  }
+}

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <title>Uncensored AI Studio</title>
+    <script>
+(function(){
+  var shown = false;
+  function showError(msg, stack) {
+    if (shown) return;
+    shown = true;
+    var text = 'ERROR: ' + msg;
+    if (stack) text += '\n' + (typeof stack === 'string' ? stack.slice(0,2000) : (stack.stack || '').slice(0,2000));
+    text += '\n\nReload the page. If this persists, re-run the setup.';
+    if (document.body) {
+      var d = document.createElement('div');
+      d.style.cssText = 'position:fixed;top:0;left:0;right:0;padding:20px;background:#fef2f2;color:#991b1b;border-bottom:3px solid #ef4444;z-index:99999;font-family:monospace;font-size:14px;white-space:pre-wrap;overflow:auto;max-height:100vh';
+      d.textContent = text;
+      document.body.prepend(d);
+    } else {
+      document.write('<pre style="background:#fef2f2;color:#991b1b;padding:20px;font-family:monospace;font-size:14px;white-space:pre-wrap">' + text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') + '</pre>');
+    }
+  }
+  window.onerror = function(m, u, l, c, e) { showError(m, e); };
+  window.addEventListener('unhandledrejection', function(e) {
+    showError(e.reason && e.reason.message || String(e.reason), e.reason);
+  });
+  setTimeout(function() {
+    if (!shown && document.getElementById('root') && document.getElementById('root').children.length === 0) {
+      showError('App failed to load within 15 seconds. The page may have a JavaScript error. Check the browser console (F12).');
+    }
+  }, 15000);
+})();
+</script>
+  </head>
+
+  <body>
+    <div id="root">
+      <div style="display:flex;align-items:center;justify-content:center;min-height:100vh;font-family:Outfit,sans-serif;color:#666;font-size:18px;background:#fafafa">
+        <div style="text-align:center">
+          <div style="font-size:32px;margin-bottom:12px">Loading...</div>
+          <div style="font-size:14px;color:#999">Uncensored AI Studio</div>
+        </div>
+      </div>
+    </div>
+    <script defer src="/hls.min.js"></script>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

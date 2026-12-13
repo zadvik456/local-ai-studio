@@ -1,0 +1,81 @@
+{
+  "providers": {
+    "danbooru": {
+      "enabled": true,
+      "weight": 96
+    },
+    "archive": {
+      "enabled": true,
+      "weight": 45
+    },
+    "peertube-libre": {
+      "enabled": true,
+      "weight": 93
+    },
+    "duckduckgo": {
+      "enabled": true,
+      "weight": 100
+    },
+    "clopclop": {
+      "enabled": true,
+      "weight": 69
+    },
+    "xvideos": {
+      "enabled": true,
+      "weight": 88
+    },
+    "spankbang": {
+      "enabled": true,
+      "weight": 64
+    },
+    "youporn": {
+      "enabled": true,
+      "weight": 81
+    },
+    "youjizz": {
+      "enabled": true,
+      "weight": 67
+    },
+    "porn300": {
+      "enabled": true,
+      "weight": 83
+    },
+    "highporn": {
+      "enabled": true,
+      "weight": 69
+    },
+    "pornhoarder": {
+      "enabled": true,
+      "weight": 22
+    },
+    "xporner": {
+      "enabled": true,
+      "weight": 28
+    },
+    "hdzog": {
+      "enabled": true,
+      "weight": 43
+    },
+    "yourporn": {
+      "enabled": true,
+      "weight": 54
+    },
+    "vjav": {
+      "enabled": true,
+      "weight": 18
+    },
+    "realbooru": {
+      "enabled": true,
+      "weight": 50
+    },
+    "youtube": {
+      "enabled": true,
+      "weight": 100
+    },
+    "konachan": {
+      "enabled": true,
+      "weight": 100
+    }
+  },
+  "customProviders": []
+}

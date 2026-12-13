@@ -1,0 +1,132 @@
+{
+  "models": {
+    "gemma-2-2b-it-abliterated-Q4_K_M.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 16,
+        "contextSize": 2048,
+        "gpuLayers": 0,
+        "cacheTypeK": "q8_0",
+        "cacheTypeV": "q8_0",
+        "batchSize": 512,
+        "ubatchSize": 512,
+        "flashAttn": true
+      },
+      "updatedAt": "2026-12-13T05:58:10.310Z"
+    },
+    "gemma-4-12B-it-uncensored-opus4.7-cot-Q2_K.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 16,
+        "contextSize": 4096,
+        "gpuLayers": 0,
+        "cacheTypeK": "q4_0",
+        "cacheTypeV": "q4_0",
+        "batchSize": 256,
+        "ubatchSize": 256,
+        "flashAttn": false
+      },
+      "updatedAt": "2026-07-08T11:31:03.160Z"
+    },
+    "Llama-3.1-8B-Lexi-Uncensored-V2-IQ2_M.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 16,
+        "contextSize": 8192,
+        "gpuLayers": -1,
+        "cacheTypeK": "q4_0",
+        "cacheTypeV": "q4_0",
+        "batchSize": 512,
+        "ubatchSize": 512,
+        "flashAttn": true
+      },
+      "updatedAt": "2026-07-12T13:35:55.830Z"
+    },
+    "google_gemma-4-26B-A4B-it-IQ2_XXS.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 16,
+        "contextSize": 4096,
+        "gpuLayers": 0,
+        "cacheTypeK": "q4_0",
+        "cacheTypeV": "q4_0",
+        "batchSize": 256,
+        "ubatchSize": 256,
+        "flashAttn": false
+      },
+      "updatedAt": "2026-07-09T14:55:02.818Z"
+    },
+    "GLM-4.6V-Flash-Q4_K_S.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 16,
+        "contextSize": 4096,
+        "gpuLayers": 50,
+        "cacheTypeK": "q4_0",
+        "cacheTypeV": "q4_0",
+        "batchSize": 256,
+        "ubatchSize": 256,
+        "flashAttn": false
+      },
+      "updatedAt": "2026-08-14T07:58:56.160Z"
+    },
+    "Bonsai-27B-Q1_0.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "VULKAN GPU",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 16,
+        "contextSize": 4096,
+        "gpuLayers": -1,
+        "cacheTypeK": "q4_0",
+        "cacheTypeV": "q4_0",
+        "batchSize": 512,
+        "ubatchSize": 512,
+        "flashAttn": true
+      },
+      "updatedAt": "2026-11-29T17:21:12.898Z"
+    },
+    "LFM3-VL-2B-Q6_K.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 16,
+        "contextSize": 8192,
+        "gpuLayers": -1,
+        "cacheTypeK": "q8_0",
+        "cacheTypeV": "q8_0",
+        "batchSize": 512,
+        "ubatchSize": 512,
+        "flashAttn": true
+      },
+      "updatedAt": "2026-12-13T05:22:38.813Z"
+    },
+    "gemma-4-12b-it-uncensored-Q2_K.gguf": {
+      "preferredBackend": "vulkan",
+      "lastBackendMode": "VULKAN GPU",
+      "lastBackendBinary": "llama-server",
+      "lastSettings": {
+        "threads": 14,
+        "contextSize": 2048,
+        "gpuLayers": -1,
+        "cacheTypeK": "q8_0",
+        "cacheTypeV": "q8_0",
+        "batchSize": 512,
+        "ubatchSize": 512,
+        "flashAttn": true
+      },
+      "updatedAt": "2026-11-28T04:13:42.221Z"
+    }
+  }
+}

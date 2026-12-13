@@ -1,0 +1,53 @@
+# Installed runtimes and binaries
+app/backend/
+app/llm-backend/
+app/speech-backend/
+app/tts-runtime/venv/
+app/tts-runtime/audiocpp_*
+app/tts-runtime/lib*.so*
+app/tts-runtime/lib*.dll
+app/tts-runtime/lib*.dylib
+app/tts-runtime/vulkan/
+app/tts-runtime/cuda/
+app/tts-runtime/model_specs/
+app/tts-runtime/models/
+app/tts-runtime/server.json
+app/tools/
+app/openvino-models/
+app/staged-backends/
+
+# Models and voices
+app/models/
+app/llm-models/
+app/mmproj-models/
+app/speech-models/
+app/tts-models/
+app/tts-voices/
+app/video-models/
+app/tts-cache/
+app/tts-temp/
+
+# User data
+app/chat-history/
+app/outputs/
+app/transcriptions/
+app/tts-outputs/
+app/video-outputs/
+app/audio-enhancements/
+app/settings.json
+app/portable/
+app/cache/
+app/logs/
+app/dist/
+
+# Dependencies
+node_modules/
+app/frontend/node_modules/
+app/frontend/node_modules_*/
+
+# Archives and temp
+*.zip
+*.7z
+*.part
+*.log
+build.err

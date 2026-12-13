@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+"use strict";
+
+// serve.cjs — portable static file server + backend process manager
+// Serves app/dist/, manages sd-vulkan.exe lifecycle with correct CLI flags
+// serve.cjs — portable static file server + backend process manager
+// Serves app/dist/, manages sd-vulkan.exe lifecycle with correct CLI flags
+
+const http     = require("http");
+const https    = require("https");
+const fs       = require("fs");
+const net      = require("net");
+const os       = require("os");
+const path     = require("path");
+const crypto   = require("crypto");
+const TtsService = require('./services/tts');
+const { warmFile, warmBudgetForModel, humanSpeed } = require("./services/warmloader");
+const { spawn, spawnSync, execSync, exec, execFile } = require("child_process");
+const { comprehensiveWebSearch, searchImageSamples, searchWithSelfImprovement, searchImages, searchVideos, getVideoSources, getImageSources, resolveVideoUrl, downloadImageAsBase64, WEB_SEARCH_HISTORY, TTS_HISTORY, VIDEO_HISTORY } = require("../search/core");
+
+// HTTP keep-alive agent for llama-server (eliminates TCP handshake per request)
+const llmHttpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 1,
+  keepAliveMsecs: 30000,
+});
+
+const HF_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const hfModelCache = new Map();
+const hfProjectorCache = new Map();
+
+// ---- Page-cache warming --------------------------------------------------
+// The app runs off a USB drive, so the OS page cache is the single biggest
+// lever for "instant" model loads: pre-read the model file into RAM before
+// the backend spawns, and both sd.cpp and llama.cpp end up reading mmap/disk
+// pages straight from memory instead of the slow drive.
+const WARM_HEADROOM_BYTES = 1536 * 1024 * 1024; // leave ~1.5 GiB free for the backend process
+const FAST_RELOAD_WINDOW_MS = 90 * 1000;        // skip re-warming files cached within 90s
+const lastWarmFinish = new Map();               // model file -> Date.now() of last full warm
+
+function isRecentlyWarm(file) {
+  const stamp = lastWarmFinish.get(file);
+  return typeof stamp === "number" && (Date.now() - stamp) < FAST_RELOAD_WINDOW_MS;
+}
+
