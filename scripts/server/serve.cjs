@@ -333,6 +333,80 @@ let backendUnloadState = {
   phase: "",
   progress: 0,
 };
+// Extra sd-server flags exposed in Settings > Image Generation > sd.cpp Options.
+// type: "string" | "int" | "number" | "bool". Empty value = leave model default.
+const SD_CPP_OPTION_DEFS = [
+  { key: "highNoiseSteps", flag: "--high-noise-steps", type: "int" },
+  { key: "batchCount", flag: "--batch-count", type: "int" },
+  { key: "strength", flag: "--strength", type: "number" },
+  { key: "vaceStrength", flag: "--vace-strength", type: "number" },
+  { key: "sigmas", flag: "--sigmas", type: "string" },
+  { key: "extraSampleArgs", flag: "--extra-sample-args", type: "string" },
+  { key: "circular", flag: "--circular", type: "bool" },
+  { key: "circularX", flag: "--circularx", type: "bool" },
+  { key: "circularY", flag: "--circulary", type: "bool" },
+  { key: "type", flag: "--type", type: "string" },
+  { key: "vaeFormat", flag: "--vae-format", type: "string" },
+  { key: "modelArgs", flag: "--model-args", type: "string" },
+  { key: "tensorTypeRules", flag: "--tensor-type-rules", type: "string" },
+  { key: "paramsBackend", flag: "--params-backend", type: "string" },
+  { key: "splitMode", flag: "--split-mode", type: "string" },
+  { key: "rpcServers", flag: "--rpc-servers", type: "string" },
+  { key: "maxVram", flag: "--max-vram", type: "string" },
+  { key: "conditioningCacheSize", flag: "--conditioning-cache-size", type: "int" },
+  { key: "weightResidencyTtl", flag: "--weight-residency-ttl", type: "int" },
+  { key: "logLevel", flag: "--log-level", type: "string" },
+  { key: "maxPendingJobs", flag: "--max-pending-jobs", type: "int" },
+  { key: "completedTtlSeconds", flag: "--completed-ttl-seconds", type: "int" },
+  { key: "noMediaView", flag: "--no-media-view", type: "bool" },
+  { key: "disablePrefetch", flag: "--disable-prefetch", type: "bool" },
+  { key: "disableSegmentedCompute", flag: "--disable-segmented-compute", type: "bool" },
+  { key: "forceSdxlVaeConvScale", flag: "--force-sdxl-vae-conv-scale", type: "bool" },
+  { key: "mmap", flag: "--mmap", type: "bool" },
+  { key: "sageAttn", flag: "--sage-attn", type: "bool" },
+  { key: "taesdPreviewOnly", flag: "--taesd-preview-only", type: "bool" },
+  { key: "linearScale", flag: "--linear-scale", type: "number" },
+  { key: "attnScale", flag: "--attn-scale", type: "number" },
+  { key: "linearType", flag: "--linear-type", type: "string" },
+  { key: "convDirect", flag: "--conv-direct", type: "string" },
+  { key: "flashAttnMode", flag: "--flash-attn", type: "string" },
+  { key: "autoFit", flag: "--auto-fit", type: "string" },
+  { key: "clipVision", flag: "--clip_vision", type: "string", modelPath: true },
+  { key: "llmVision", flag: "--llm_vision", type: "string", modelPath: true },
+  { key: "audioEncoder", flag: "--audio-encoder", type: "string", modelPath: true },
+  { key: "taesd", flag: "--taesd", type: "string", modelPath: true },
+  { key: "controlNet", flag: "--control-net", type: "string", modelPath: true },
+  { key: "embdDir", flag: "--embd-dir", type: "string" },
+  { key: "hiresUpscalersDir", flag: "--hires-upscalers-dir", type: "string" },
+  { key: "upscaleModel", flag: "--upscale-model", type: "string", modelPath: true },
+  { key: "hires", flag: "--hires", type: "bool" },
+  { key: "hiresUpscaler", flag: "--hires-upscaler", type: "string" },
+  { key: "hiresScale", flag: "--hires-scale", type: "number" },
+  { key: "hiresWidth", flag: "--hires-width", type: "int" },
+  { key: "hiresHeight", flag: "--hires-height", type: "int" },
+  { key: "hiresSteps", flag: "--hires-steps", type: "int" },
+  { key: "hiresDenoisingStrength", flag: "--hires-denoising-strength", type: "number" },
+  { key: "hiresUpscaleTileSize", flag: "--hires-upscale-tile-size", type: "int" },
+  { key: "hiresSigmas", flag: "--hires-sigmas", type: "string" },
+  { key: "upscaleRepeats", flag: "--upscale-repeats", type: "int" },
+  { key: "upscaleTileSize", flag: "--upscale-tile-size", type: "int" },
+  { key: "temporalTiling", flag: "--temporal-tiling", type: "bool" },
+  { key: "vaeTileSizeSpec", flag: "--vae-tile-size", type: "string" },
+  { key: "vaeRelativeTileSize", flag: "--vae-relative-tile-size", type: "string" },
+  { key: "vaeTileOverlap", flag: "--vae-tile-overlap", type: "number" },
+  { key: "extraTilingArgs", flag: "--extra-tiling-args", type: "string" },
+  { key: "disableImageMetadata", flag: "--disable-image-metadata", type: "bool" },
+  { key: "cacheMode", flag: "--cache-mode", type: "string" },
+  { key: "cacheOption", flag: "--cache-option", type: "string" },
+  { key: "scmMask", flag: "--scm-mask", type: "string" },
+  { key: "scmPolicy", flag: "--scm-policy", type: "string" },
+  { key: "qwenImageLayers", flag: "--qwen-image-layers", type: "int" },
+  { key: "videoFrames", flag: "--video-frames", type: "int" },
+  { key: "fps", flag: "--fps", type: "int" },
+];
+const SD_CPP_OPTION_BY_KEY = new Map(SD_CPP_OPTION_DEFS.map((def) => [def.key, def]));
+const SD_CPP_OPTION_DEFAULTS = Object.fromEntries(SD_CPP_OPTION_DEFS.map((def) => [def.key, null]));
+
 let currentSettings = {
   model:    null,
   steps:    20,
@@ -376,6 +450,7 @@ let currentSettings = {
   batchedCfg: true,
   vaeTileSize: null,
   vaeTileOverlap: null,
+  ...SD_CPP_OPTION_DEFAULTS,
 };
 
 const BACKEND_RESTART_SETTING_KEYS = [
@@ -419,11 +494,19 @@ const BACKEND_RESTART_SETTING_KEYS = [
   "batchedCfg",
   "vaeTileSize",
   "vaeTileOverlap",
+  ...SD_CPP_OPTION_DEFS.map((def) => def.key),
 ];
 
 function normalizeBackendSettingValue(key, value) {
   if (value === undefined || value === null || value === "") return value === "" ? null : value;
   if (key === "model") return path.resolve(String(value));
+  const sdDef = SD_CPP_OPTION_BY_KEY.get(key);
+  if (sdDef) {
+    if (sdDef.type === "bool") return Boolean(value);
+    if (sdDef.type === "int") return parseInt(value);
+    if (sdDef.type === "number") return Math.round(parseFloat(value) * 1000) / 1000;
+    return String(value);
+  }
   if (["steps", "threads", "width", "height", "vaeTileSize"].includes(key)) return parseInt(value);
   if (["cfgScale", "vaeTileOverlap", "eta", "flowShift", "imgCfgScale", "controlStrength", "moeBoundary"].includes(key)) return Math.round(parseFloat(value) * 1000) / 1000;
   if (["useGpu", "vaeTiling", "vaeOnCpu", "flashAttn", "diffusionModel", "offloadToCpu", "eagerLoad", "batchedCfg"].includes(key)) return Boolean(value);
@@ -4684,6 +4767,28 @@ async function startBackend(settings = {}) {
         args.push(flagName, String(Number(value)));
       }
     }
+    // Extra sd.cpp option selectors from Settings > Image Generation.
+    for (const def of SD_CPP_OPTION_DEFS) {
+      if (def.key === "flashAttnMode" || def.key === "vaeTileOverlap") continue;
+      const value = currentSettings[def.key];
+      if (value === null || value === undefined || value === "") continue;
+      if (def.type === "bool") {
+        if (value === true) args.push(def.flag);
+      } else if (def.type === "int") {
+        const n = parseInt(value, 10);
+        if (Number.isFinite(n)) args.push(def.flag, String(n));
+      } else if (def.type === "number") {
+        const n = parseFloat(value);
+        if (Number.isFinite(n)) args.push(def.flag, String(n));
+      } else {
+        let textVal = String(value);
+        if (def.modelPath && !path.isAbsolute(textVal)) {
+          const resolved = path.join(MODELS, textVal);
+          if (fs.existsSync(resolved)) textVal = resolved;
+        }
+        args.push(def.flag, textVal);
+      }
+    }
     // Multi-file pipelines load the main file as a standalone diffusion model;
     // a single-file checkpoint loads through --model instead.
     if (currentSettings.diffusionModel) {
@@ -4735,7 +4840,9 @@ async function startBackend(settings = {}) {
     if (currentSettings.vaeOnCpu) {
       args.push("--vae-on-cpu");
     }
-    if (currentSettings.flashAttn) {
+    if (currentSettings.flashAttnMode) {
+      args.push("--flash-attn", String(currentSettings.flashAttnMode));
+    } else if (currentSettings.flashAttn) {
       if (supportsFlags) {
         args.push("--flash-attn", "on");
       } else if (requestedBackend === "cuda") {
@@ -4764,6 +4871,12 @@ async function startBackend(settings = {}) {
       ["--embeddings-connectors", currentSettings.embeddingsConnectors],
       ["--tokenizer", currentSettings.tokenizer],
       ["--audio-vae", currentSettings.audioVae],
+      ["--clip_vision", currentSettings.clipVision],
+      ["--llm_vision", currentSettings.llmVision],
+      ["--audio-encoder", currentSettings.audioEncoder],
+      ["--taesd", currentSettings.taesd],
+      ["--control-net", currentSettings.controlNet],
+      ["--upscale-model", currentSettings.upscaleModel],
     ];
     const skippedCompanions = [];
     for (const [flagName, value] of COMPANION_ARGS) {
@@ -4778,7 +4891,7 @@ async function startBackend(settings = {}) {
     if (currentSettings.offloadToCpu) args.push("--offload-to-cpu");
     if (currentSettings.eagerLoad) args.push("--eager-load");
     if (currentSettings.batchedCfg === false) args.push("--batched-cfg", "off");
-    if (Number(currentSettings.vaeTileSize) > 0) {
+    if (Number(currentSettings.vaeTileSize) > 0 && !currentSettings.vaeTileSizeSpec) {
       args.push("--vae-tile-size", String(currentSettings.vaeTileSize));
     }
     if (currentSettings.vaeTileOverlap !== null && currentSettings.vaeTileOverlap !== undefined && currentSettings.vaeTileOverlap !== "") {
@@ -7800,6 +7913,12 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
       ["embeddings_connectors", "embeddingsConnectors"],
       ["tokenizer", "tokenizer"],
       ["audio_vae", "audioVae"],
+      ["clip_vision", "clipVision"],
+      ["llm_vision", "llmVision"],
+      ["audio_encoder", "audioEncoder"],
+      ["taesd", "taesd"],
+      ["control_net", "controlNet"],
+      ["upscale_model", "upscaleModel"],
     ];
     for (const [bodyKey, settingKey] of COMPANION_FIELDS) {
       if (body[bodyKey] !== undefined) newSettings[settingKey] = body[bodyKey] ? String(body[bodyKey]) : null;
@@ -7819,6 +7938,25 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (body.vae_tile_overlap !== undefined) {
       const overlap = parseFloat(body.vae_tile_overlap);
       newSettings.vaeTileOverlap = Number.isFinite(overlap) ? Math.min(1, Math.max(0, overlap)) : null;
+    }
+    if (body.sd_options && typeof body.sd_options === "object") {
+      for (const def of SD_CPP_OPTION_DEFS) {
+        if (!(def.key in body.sd_options)) continue;
+        const raw = body.sd_options[def.key];
+        if (raw === undefined || raw === null || raw === "") {
+          newSettings[def.key] = null;
+        } else if (def.type === "bool") {
+          newSettings[def.key] = raw === true || raw === "true";
+        } else if (def.type === "int") {
+          const n = parseInt(raw, 10);
+          newSettings[def.key] = Number.isFinite(n) ? n : null;
+        } else if (def.type === "number") {
+          const n = parseFloat(raw);
+          newSettings[def.key] = Number.isFinite(n) ? Math.round(n * 1000) / 1000 : null;
+        } else {
+          newSettings[def.key] = String(raw);
+        }
+      }
     }
     try {
       const targetModel = newSettings.model || currentSettings.model || getDefaultModel();

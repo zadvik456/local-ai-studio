@@ -5,7 +5,6 @@ import {
   Film, Mic, Volume2, MessagesSquare, Download, Upload,
   Trash2, Info, Cpu, Search, Globe, ChevronDown, Sliders,
 } from "lucide-react";
-import SdCppSelectors from "./SdCppSelectors";
 import {
   startServer, stopServer, getBackendStatus,
   getVideoStatus, listVideoModels, downloadVideoModel, importVideoModel, deleteVideoModel,
@@ -33,6 +32,12 @@ const COMPANION_FIELDS = [
   { key: "embeddingsConnectors", label: "Embeddings connectors" },
   { key: "tokenizer", label: "Tokenizer" },
   { key: "audioVae", label: "Audio VAE" },
+  { key: "clipVision", label: "CLIP Vision" },
+  { key: "llmVision", label: "LLM Vision" },
+  { key: "audioEncoder", label: "Audio Encoder" },
+  { key: "taesd", label: "TAESD (preview decoder)" },
+  { key: "controlNet", label: "ControlNet" },
+  { key: "upscaleModel", label: "Upscale model (ESRGAN)" },
 ];
 
 /* Scan hint (`type` from /api/models) → picker key. */
@@ -47,12 +52,18 @@ const HINT_TO_FIELD = {
   embeddings: "embeddingsConnectors",
   tokenizer: "tokenizer",
   audio_vae: "audioVae",
+  clip_vision: "clipVision",
+  llm_vision: "llmVision",
+  audio_encoder: "audioEncoder",
+  taesd: "taesd",
+  controlnet: "controlNet",
+  upscale: "upscaleModel",
 };
 
 const EMPTY_COMPANIONS = {
   vae: "", clipL: "", clipG: "", t5xxl: "", llm: "",
   uncondDiffusionModel: "", highNoiseDiffusionModel: "",
-  embeddingsConnectors: "", tokenizer: "", audioVae: "",
+  embeddingsConnectors: "", tokenizer: "",   audioVae: "", clipVision: "", llmVision: "", audioEncoder: "", taesd: "", controlNet: "", upscaleModel: "",
 };
 
 /* Video split-pipeline selectors (saved in videoSettings). */
@@ -566,6 +577,12 @@ function ModelManager(props) {
         embeddingsConnectors: s.embeddingsConnectors || "",
         tokenizer: s.tokenizer || "",
         audioVae: s.audioVae || "",
+        clipVision: s.clipVision || "",
+        llmVision: s.llmVision || "",
+        audioEncoder: s.audioEncoder || "",
+        taesd: s.taesd || "",
+        controlNet: s.controlNet || "",
+        upscaleModel: s.upscaleModel || "",
       };
       setCompanions(next);
       if (Object.values(next).some(Boolean)) setMultiFileEnabled(true);
@@ -1242,14 +1259,6 @@ function ModelManager(props) {
                 </div>
               </div>
             )}
-          </div>
-
-          <div className="m3-card">
-            <div className="m3-card-title"><Sliders size={18} /> sd.cpp options</div>
-            <div style={{ ...muted, marginBottom: 10 }}>
-              These options are shared with the Image Generator. Load the model again after a change.
-            </div>
-            <SdCppSelectors constraints={constraints} setConstraints={setConstraints} disabled={loading} />
           </div>
 
           <div className="m3-card">

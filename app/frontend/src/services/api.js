@@ -1,5 +1,6 @@
 // Tauri API helper for desktop mode, falling back to HTTP/Mock in browser
 // Lazy-loaded to avoid bundling Tauri internals in browser mode
+import { SD_CPP_OPTION_KEYS } from "../components/SdCppSelectors";
 let _tauriInvoke = null;
 let _tauriInvokePromise = null;
 async function getTauriInvoke() {
@@ -314,6 +315,12 @@ export async function startServer(modelPath, constraints) {
       if (s.embeddingsConnectors) existingCompanions.embeddings_connectors = s.embeddingsConnectors;
       if (s.tokenizer) existingCompanions.tokenizer = s.tokenizer;
       if (s.audioVae) existingCompanions.audio_vae = s.audioVae;
+      if (s.clipVision) existingCompanions.clip_vision = s.clipVision;
+      if (s.llmVision) existingCompanions.llm_vision = s.llmVision;
+      if (s.audioEncoder) existingCompanions.audio_encoder = s.audioEncoder;
+      if (s.taesd) existingCompanions.taesd = s.taesd;
+      if (s.controlNet) existingCompanions.control_net = s.controlNet;
+      if (s.upscaleModel) existingCompanions.upscale_model = s.upscaleModel;
       if (s.diffusionModel) existingCompanions.diffusion_model = true;
       if (typeof s.offloadToCpu === "boolean") existingCompanions.offload_to_cpu = s.offloadToCpu;
       if (typeof s.eagerLoad === "boolean") existingCompanions.eager_load = s.eagerLoad;
@@ -322,6 +329,11 @@ export async function startServer(modelPath, constraints) {
       if (s.vaeTileOverlap !== null && s.vaeTileOverlap !== undefined) existingCompanions.vae_tile_overlap = s.vaeTileOverlap;
     }
   } catch (_) {}
+
+  const sdOptions = {};
+  for (const key of SD_CPP_OPTION_KEYS) {
+    sdOptions[key] = constraints[key] === undefined ? null : constraints[key];
+  }
 
   try {
     const res = await fetch("/api/restart-backend", {
@@ -363,6 +375,13 @@ export async function startServer(modelPath, constraints) {
         embeddings_connectors: constraints.embeddingsConnectors || existingCompanions.embeddings_connectors || null,
         tokenizer: constraints.tokenizer || existingCompanions.tokenizer || null,
         audio_vae: constraints.audioVae || existingCompanions.audio_vae || null,
+        clip_vision: constraints.clipVision || existingCompanions.clip_vision || null,
+        llm_vision: constraints.llmVision || existingCompanions.llm_vision || null,
+        audio_encoder: constraints.audioEncoder || existingCompanions.audio_encoder || null,
+        taesd: constraints.taesd || existingCompanions.taesd || null,
+        control_net: constraints.controlNet || existingCompanions.control_net || null,
+        upscale_model: constraints.upscaleModel || existingCompanions.upscale_model || null,
+        sd_options: sdOptions,
         offload_to_cpu: constraints.offloadToCpu === true || existingCompanions.offload_to_cpu === true,
         eager_load: constraints.eagerLoad === true || existingCompanions.eager_load === true,
         batched_cfg: constraints.batchedCfg !== undefined ? constraints.batchedCfg !== false : existingCompanions.batched_cfg !== false,

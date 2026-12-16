@@ -1,6 +1,6 @@
 import React, { memo, useState, useRef, useCallback, useEffect } from "react";
 import { AlertTriangle, Sparkles, Download, Copy, RefreshCw, Check, Sliders, Trash2, ImagePlus, Search, Globe, X, Maximize2, Brush, Eraser, Undo2, Upload } from "lucide-react";
-import SdCppSelectors from "./SdCppSelectors";
+import { SD_CPP_OPTION_KEYS } from "./SdCppSelectors";
 import {
   generateImage,
   startServer,
@@ -520,7 +520,7 @@ function Generator({
             (requestedBackend !== "openvino-npu" && (parseInt(settings.clipSkip) || 1) !== (parseInt(constraints.clipSkip) || 1)) ||
             (requestedBackend !== "openvino-npu" && (parseFloat(settings.guidance) || 0) !== (parseFloat(constraints.guidance) || 0)) ||
             (requestedBackend !== "openvino-npu" && parseInt(settings.threads) !== parseInt(constraints.threads)) ||
-            (requestedBackend !== "openvino-npu" && ["rng", "samplerRng", "prediction", "loraApplyMode", "eta", "flowShift", "imgCfgScale", "controlStrength", "moeBoundary"].some((k) => String(settings[k] ?? "") !== String(constraints[k] ?? ""))) ||
+            (requestedBackend !== "openvino-npu" && SD_CPP_OPTION_KEYS.some((k) => k !== "seed" && k !== "guidance" && String(settings[k] ?? "") !== String(constraints[k] ?? ""))) ||
             Boolean(settings.useGpu) !== (constraints.useGpu !== false) ||
             parseInt(settings.width || 512) !== parseInt(constraints.width || 512) ||
             parseInt(settings.height || 512) !== parseInt(constraints.height || 512) ||
@@ -1007,16 +1007,39 @@ function Generator({
     setErrorMsg(null);
     try {
       const imgData = baseImage.startsWith("data:") ? baseImage : await imageUrlToDataUrl(baseImage);
+      // Fit the source image and mask to the generation size, so uploaded
+      // photos with any dimensions work with the backend.
+      const srcImg = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error("Could not read the editor image."));
+        im.src = imgData;
+      });
+      let targetW = parseInt(constraints.width, 10) || 512;
+      let targetH = parseInt(constraints.height, 10) || 512;
+      const isSD15 = activeModel?.name?.toLowerCase().includes("1.5") || activeModel?.toLowerCase?.().includes("1.5");
+      if (isSD15) {
+        const snapped = (targetW + targetH) / 2 >= 768 ? 1024 : 512;
+        targetW = snapped;
+        targetH = snapped;
+      } else {
+        targetW = Math.max(128, Math.round(targetW / 8) * 8);
+        targetH = Math.max(128, Math.round(targetH / 8) * 8);
+      }
+      const initCanvas = document.createElement("canvas");
+      initCanvas.width = targetW;
+      initCanvas.height = targetH;
+      initCanvas.getContext("2d").drawImage(srcImg, 0, 0, targetW, targetH);
       const srcMask = editorMaskRef.current;
       const bwMask = document.createElement("canvas");
-      bwMask.width = srcMask.width;
-      bwMask.height = srcMask.height;
+      bwMask.width = targetW;
+      bwMask.height = targetH;
       const bwCtx = bwMask.getContext("2d");
       bwCtx.fillStyle = "#000";
       bwCtx.fillRect(0, 0, bwMask.width, bwMask.height);
-      bwCtx.drawImage(srcMask, 0, 0);
+      bwCtx.drawImage(srcMask, 0, 0, targetW, targetH);
       const maskData = bwMask.toDataURL("image/png");
-      const savedUrl = await doGenerate(imgData, editorPrompt, { maskDataUrl: maskData, editor: true });
+      const savedUrl = await doGenerate(initCanvas.toDataURL("image/png"), editorPrompt, { maskDataUrl: maskData, editor: true });
       if (savedUrl) {
         setBaseImage(savedUrl);
         setEditorNotice(null);
@@ -1347,8 +1370,6 @@ await startServer(activeModel, constraints);
                   </div>
                 </div>
               </div>
-
-              <SdCppSelectors constraints={constraints} setConstraints={setConstraints} disabled={isGenerating} />
 
               {/* Generate Trigger Button */}
               <button

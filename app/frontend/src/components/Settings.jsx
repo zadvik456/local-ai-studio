@@ -25,6 +25,7 @@ import {
   saveVideoScraperSettings,
   getVideoSources,
 } from "../services/api";
+import SdCppSelectors from "./SdCppSelectors";
 import { THEMES } from "../themes";
 
 const ASPECT_RATIOS = [
@@ -1162,6 +1163,13 @@ function Settings({
             </div>
           </div>
         </div>
+          </div>
+          <div className="settings-subsection" style={{ marginTop: 16 }}>
+            <div className="settings-subsection-title">
+              <Settings2 size={16} />
+              sd.cpp Options
+            </div>
+            <SdCppSelectors constraints={constraints} setConstraints={setConstraints} />
           </div>
         </div>
       )}
