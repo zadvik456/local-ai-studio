@@ -11,6 +11,10 @@
 </p>
 
 <p align="center">
+  📦 <strong>Source code and releases:</strong> <a href="https://github.com/zadvik456/local-ai-studio">https://github.com/zadvik456/local-ai-studio</a>
+</p>
+
+<p align="center">
   🎥 <strong>Watch the Setup & Demo Video:</strong> <a href="https://youtu.be/qvamkqmLPn8">https://youtu.be/qvamkqmLPn8</a>
 </p>
 
@@ -24,6 +28,7 @@
 
 
 ## 📖 Table of Contents
+* [Clone the Repository](#clone-the-repository)
 * [What is Uncensored AI Studio?](#what-is-uncensored-ai-studio)
 * [Key Features](#key-features)
 * [Workspace & Engine Architecture](#workspace-architecture)
@@ -37,6 +42,17 @@
 * [Troubleshooting & FAQ](#troubleshooting-faq)
 * [Building From Source](#building-from-source)
 * [Licensing](#licensing)
+
+---
+
+## <a id="clone-the-repository"></a>📦 Clone the Repository
+
+```bash
+git clone https://github.com/zadvik456/local-ai-studio.git
+cd local-ai-studio
+```
+
+That folder is the whole app. Models, backends and outputs stay inside it. The repository is [github.com/zadvik456/local-ai-studio](https://github.com/zadvik456/local-ai-studio). Put problems and model requests in its Issues tab.
 
 ---
 
@@ -60,6 +76,18 @@ It unifies four major local AI capabilities into one high-performance desktop in
 *   **Integrated Model Manager:** Paste Hugging Face URLs to download weights directly, or drag-and-drop local weights to import them.
 *   **Live Performance Monitor:** Track CPU, RAM, GPU, and VRAM utilization in real-time directly inside the web UI.
 *   **Local Output Gallery:** Saves generated images side-by-side with prompt parameters and metadata JSON files.
+*   **Full sd.cpp Sampling Control:** Pick any sampler (21 methods, `euler` to `lms`) and any scheduler (`auto`, `karras`, `exponential`, `beta` and more), set CLIP skip and distilled guidance, on both the image and the video generator.
+*   **LoRA Multi-Select in the Model Manager:** All LoRA files live in `app/lora-image-models/`. Tick several of them and set a weight for each in **Model Manager → Image → LoRA image models**. The app adds `<lora:name:weight>` tags to the prompt for the image and the video generator.
+*   **One Downloads Popup:** Every download shows in one place: image, text, speech and voice models. Each line shows the file name, percent, size sent, speed and time left.
+*   **Import Progress:** A model import shows its file name, percent, MB/GB copied and speed, and the new file appears in the list when it is done.
+*   **Context Bar in Text Chat:** A bar above the chat shows how much of the model context window is used, as a percent and as tokens.
+*   **DeepThink and Web Search:** Both switches sit in the chat box and show on or off. DeepThink works with thinking models and with models that have no thinking switch. Web search runs on the message and on an attached file.
+*   **Any File Size in Chat:** Attach a small or a 1 GB file. Pictures are scaled down before they are sent, and the start of a long text file is used so the chat always answers.
+*   **Image and Video Scraper:** Search many web sources at once, filter by normal or uncensored, open a full-screen viewer, keep an image as a reference, or save a video into the history strip. The server proxies hotlink-protected files.
+*   **Negative Prompt and Add to Last Image:** Keep unwanted content out of the image, and edit the last result with a short extra prompt.
+*   **One-Click Backend Updates:** **Settings → Backend Updates** checks llama.cpp, stable-diffusion.cpp, audio.cpp and whisper.cpp, downloads the build that matches your system, swaps it in and keeps a backup. A source-only release is reported as "no matching build" and nothing is touched.
+*   **Checked Voice Models:** Before a TTS GGUF is imported or loaded, the app reads its header. A package that audio.cpp cannot load is refused with a plain reason instead of a crash.
+*   **Video Script Pack:** `VIDEO-SCRIPT.md` holds a ready-to-record script, titles, thumbnail idea, description, tags and a guide that keeps the video from looking AI-made.
 
 ---
 
@@ -88,7 +116,8 @@ The app is designed around single-file local models that can be loaded directly 
 | OpenVINO image model folders | Intel NPU only | `app/openvino-models/` | Download from the Model Manager after running the OpenVINO setup. |
 | CoreML image models | Apple Silicon only | `app/models/` | Requires macOS on Apple Silicon and the CoreML setup path. |
 | Flux, HiDream, Hunyuan, Wan, Qwen Image, Z-Image workflows | No | N/A | These usually require separate diffusion, VAE, and text encoder files and are not one-click checkpoint loads in this app. |
-| LoRA, ControlNet, VAE-only, text-encoder-only, or diffusion-only files | No | N/A | Companion files are not loaded as standalone image models. |
+| LoRA files | Yes | `app/lora-image-models/` | Not loaded as a model. Tick them in **Model Manager → Image → LoRA image models**. The app adds `<lora:name:weight>` to the prompt. |
+| ControlNet, VAE-only, text-encoder-only, or diffusion-only files | No | N/A | These are companion files, not standalone image models. |
 
 Known-good image models available from the Model Manager:
 
@@ -107,7 +136,21 @@ Known-good image models available from the Model Manager:
 | :--- | :--- | :--- | :--- |
 | Text Chat | `.gguf` llama.cpp models | `app/llm-models/` | Use single-file GGUF chat/instruct models. Vision models may also require a matching `mmproj` file. |
 | Speech-to-Text | whisper.cpp `.bin` models | `app/speech-models/` | Use Whisper GGML/whisper.cpp model files. |
-| Text-to-Speech | Kokoro `.json` manifests and model assets | `app/tts-models/` / `app/tts-runtime/` | Use the built-in Kokoro setup and Model Manager entries. |
+| Text-to-Speech | audio.cpp GGUF voices (VibeVoice, Kokoro, VoxCPM, Chatterbox, ZONOS and more) | `app/tts-models/` | Install from the TTS model library, or import a `.gguf` file. Use the Q8_0 or BF16 package when one exists (see the troubleshooting note below). |
+
+### Advanced generation options
+
+Both generators send the same options to `stable-diffusion.cpp`:
+
+| Option | Values | Where |
+| :--- | :--- | :--- |
+| Sampler | 21 methods: `euler`, `euler_a`, `heun`, `dpm2`, `dpm++2s_a`, `dpm++2m`, `dpm++2mv2`, `ipndm`, `ipndm_v`, `lcm`, `ddim_trailing`, `tcd`, `res_multistep`, `res_2s`, `er_sde`, `euler_cfg_pp`, `euler_a_cfg_pp`, `euler_ge`, `dpm++2m_sde`, `dpm++2m_sde_bt`, `lms` | Sampling Options |
+| Scheduler | `auto`, `discrete`, `karras`, `exponential`, `ays`, `gits`, `sgm_uniform`, `simple`, `smoothstep`, `kl_optimal`, `lcm`, `bong_tangent`, `ltx2`, `logit_normal`, `flux2`, `flux`, `beta`, `llada_image` | Sampling Options |
+| CLIP skip | 1 to 12 | Sampling Options |
+| Guidance | 0 to 30 (`0` = model default) | Sampling Options |
+| LoRA | Any `.safetensors`, `.pt`, `.pth`, `.bin` or `.gguf` file in `app/lora-image-models/` (subfolders are read too) | Model Manager → Image → LoRA image models |
+
+A sampler or CLIP skip change restarts the image backend one time. Scheduler and guidance changes do the same. The video generator passes them to each job.
 
 > [!NOTE]
 > Linux release binaries are built for Ubuntu 24.04-era systems and require `glibc 2.38+` plus `GLIBCXX_3.4.32+`. On older Ubuntu/Debian VMs, a model such as CyberRealistic may be valid but the backend can still fail before loading it. Upgrade the VM OS or build the backend from source.
@@ -117,13 +160,14 @@ Known-good image models available from the Model Manager:
 ## <a id="folder-architecture"></a>📁 Folder Architecture
 
 ```
-Uncensored-AI-Studio/
+local-ai-studio/
 ├── windows.bat                # Windows Launcher (Double-click entrypoint)
 ├── linux.sh                   # Linux Launcher (Terminal entrypoint)
 ├── mac.sh                     # macOS Launcher (Terminal entrypoint)
 ├── LICENSE                    # MIT Open Source License
 ├── .gitignore                 # Excludes models and output images from version control
 ├── README.md                  # Detailed system documentation
+├── VIDEO-SCRIPT.md            # Script, titles and recording guide for a demo video
 ├── scripts/
 │   ├── setup/                 # Platform setup and backend installers
 │   ├── reset/                 # Clean install & environment repair
@@ -134,6 +178,7 @@ Uncensored-AI-Studio/
 └── app/
     ├── frontend/              # UI source code (Vite + React)
     ├── models/                # Place image weights here (.safetensors, .gguf, .ckpt)
+    ├── lora-image-models/     # Place LoRA files here (picked in Model Manager)
     ├── llm-models/            # Place text GGUF weights here
     └── outputs/               # Saved images and parameters metadata
 ```
@@ -251,6 +296,16 @@ Ensure you have a modern web browser installed. Follow the quick guide below for
 </details>
 
 <details>
+  <summary><strong> TTS error: <code>quantized tensor byte size mismatch: model.acoustic_tokenizer.decoder.upsample_layers.2.0.convtr.convtr.weight</code></strong></summary>
+  <p>The voice file is built wrong, not your machine. VibeVoice needs its convolution weights in a 16-bit layout, and some community packages (for example <code>vibevoice-1.5b-q4-ios.gguf</code>) store them as <code>Q4_K</code>. No audio.cpp build can load that file. Delete it and install <strong>VibeVoice 1.5B Q8_0</strong> (about 3.2 GB) from the TTS model library. The app now checks a voice file before import and before load, and shows this reason instead of the raw error.</p>
+</details>
+
+<details>
+  <summary><strong> Backend update says "no matching build" for whisper.cpp</strong></summary>
+  <p>The latest whisper.cpp release ships source only, with no prebuilt binary for your system. Nothing is downloaded and the installed build keeps working. This is not an error. Use <strong>Check versions only</strong> to confirm the version numbers without downloading anything.</p>
+</details>
+
+<details>
   <summary><strong> Generation shows "server is not responding or crashed"</strong></summary>
   <p>This indicates that the local backend engine process terminated. Check your launch terminal (where you executed <code>windows.bat</code>, <code>./linux.sh</code>, or <code>./mac.sh</code>) for the exact console error. Common causes include glibc version mismatches, missing Vulkan drivers, or system out-of-memory (OOM) issues.</p>
 </details>
@@ -298,7 +353,7 @@ cmake .. -DSD_METAL=ON -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build . --config Release -j$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)
 
 # 4. Copy the binaries into this project
-cp bin/sd* /path/to/Uncensored-AI-Studio/app/backend/linux/<backend>/
+cp bin/sd* /path/to/local-ai-studio/app/backend/linux/<backend>/
 ```
 
 After copying, rename the server binary to match what `scripts/server/serve.cjs` expects:
@@ -329,6 +384,40 @@ Measured on the development machine (AMD Ryzen 7 PRO 7840HS, Radeon 780M, 13 GB 
 | Model load, text | Gemma 2 2B (1.6 GB) | CPU | a few seconds |
 
 These are examples, not promises. Speed depends on the CPU, GPU, disk and model size.
+
+## Tests in this version
+
+Run on Linux, Vulkan backend, on 13 December 2026:
+
+| Test | Result |
+|---|---|
+| `POST /api/image/scraper` with query `cat` | `ok: true`, 4 real image URLs in 10.7 s |
+| `POST /api/video/scraper` with query `cat` | `ok: true`, Wikimedia video results in 21 s |
+| `GET /api/image/sources` | 34 sources |
+| `GET /api/video/sources` | 76 sources |
+| Save and read scraper settings | Settings stored in `app/config/scraper-settings.json` |
+| `GET /api/video/proxy` on a hotlink-protected image | HTTP 200, 58 KB JPEG |
+| `POST /api/image/web-sample` | Reference image returned in 10.5 s |
+| Image with `dpm++2m`, scheduler `karras`, CLIP skip 2 | 512x512 PNG in 79 s, correct result |
+| LoRA tag for a missing file | Generation still succeeds |
+
+A full video generation was not run here because no video model is installed on the test machine.
+
+### Scraper API
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/api/image/scraper` | POST | Search images. Body: `query`, `count`, `type`, `category`, `uncensored`. |
+| `/api/image/sources` | GET | Image source list and category counts. |
+| `/api/image/web-sample` | POST | Download web reference images for a prompt. |
+| `/api/image-scraper-settings` | GET/POST | Enable or disable image providers, set weights, add custom providers. |
+| `/api/video/scraper` | POST | Search videos. |
+| `/api/video/sources` | GET | Video source list. |
+| `/api/video-scraper-settings` | GET/POST | Same settings for video providers. |
+| `/api/video/resolve` | GET | Turn a page or embed link into a direct video file URL. |
+| `/api/video/proxy` | GET | Fetch an image or video with the right Referer, so hotlink protection does not block it. |
+| `/api/video/save-scraped` | POST | Download a scraped video into `app/video-outputs/`. |
+| `/api/loras` | GET | List LoRA files for the multi-select lists. |
 
 ## Credits
 

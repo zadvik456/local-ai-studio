@@ -18,6 +18,8 @@ app/staged-backends/
 
 # Models and voices
 app/models/
+app/lora-image-models/*
+!app/lora-image-models/.gitkeep
 app/llm-models/
 app/mmproj-models/
 app/speech-models/
@@ -51,3 +53,6 @@ app/frontend/node_modules_*/
 *.part
 *.log
 build.err
+
+# Runtime scraper settings (written by the app)
+app/config/scraper-settings.json

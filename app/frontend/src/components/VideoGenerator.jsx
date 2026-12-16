@@ -4,7 +4,8 @@ import {
   getVideoStatus, listVideoModels, listVideoOutputs,
   startVideoGeneration, getVideoProgress, cancelVideoGeneration, deleteVideoOutput,
   downloadVideoModel, getDownloadProgress, scrapeVideos,
-  getVideoSources, videoProxyUrl, saveScrapedVideo
+  getVideoSources, videoProxyUrl, saveScrapedVideo,
+  listLoras, buildLoraPrompt,
 } from "../services/api";
 import WebScraperViewer from "./WebScraperViewer";
 
@@ -74,7 +75,18 @@ const PRESET_RESOLUTIONS = [
   { label: "Portrait (480×832)", w: 480,  h: 832  },
 ];
 
-const SAMPLERS = ["euler","euler_a","dpm++2m","dpm++2mv2","lcm","heun"];
+// Full sampler + scheduler list from the installed sd.cpp (`--help`).
+const SAMPLERS = [
+  "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2",
+  "ipndm", "ipndm_v", "lcm", "ddim_trailing", "tcd", "res_multistep", "res_2s",
+  "er_sde", "euler_cfg_pp", "euler_a_cfg_pp", "euler_ge", "dpm++2m_sde",
+  "dpm++2m_sde_bt", "lms",
+];
+const SCHEDULERS = [
+  "auto", "discrete", "karras", "exponential", "ays", "gits", "sgm_uniform",
+  "simple", "smoothstep", "kl_optimal", "lcm", "bong_tangent", "ltx2",
+  "logit_normal", "flux2", "flux", "beta", "llada_image",
+];
 
 /* ─── VideoGenerator component ─────────────────────────────── */
 export default function VideoGenerator({ showAlert, showConfirm, onNavigate, videoSettings, setVideoSettings }) {
@@ -123,6 +135,8 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
   const [audioFile,      setAudioFile]      = useState(videoSettings?.audioVae || "");
   const [interpolatorFile, setInterpolatorFile] = useState(videoSettings?.interpolator || "");
   const [showAdvanced,   setShowAdvanced]   = useState(false);
+  const [availableLoras, setAvailableLoras] = useState([]);
+  useEffect(() => { listLoras().then(setAvailableLoras).catch(() => {}); }, []);
 
   /* Derive settings from videoSettings */
   const vs = videoSettings || {};
@@ -134,6 +148,10 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
   const cfgScale = vs.cfgScale ?? 6;
   const seed = vs.seed ?? -1;
   const sampler = vs.sampler ?? "euler";
+  const scheduler = vs.scheduler ?? "auto";
+  const clipSkip = vs.clipSkip ?? 1;
+  const guidance = vs.guidance ?? 0;
+  const videoLoras = Array.isArray(vs.loras) ? vs.loras : [];
   const mode = vs.mode || "text-to-video";
   const inputImage = vs.inputImage || null;
   const hardware = vs.hardware || "auto";
@@ -196,6 +214,13 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
   }, [selectedModel, vaeFile, clipFile, t5File, conditionerFile, audioFile, interpolatorFile]);
 
   useEffect(() => { refresh(); }, []);
+
+  /* Reload the model list at once after an import, download or delete. */
+  useEffect(() => {
+    const onModelsChanged = () => { refresh(); };
+    window.addEventListener("localai-models-changed", onModelsChanged);
+    return () => window.removeEventListener("localai-models-changed", onModelsChanged);
+  }, [refresh]);
 
   /* Keep the Model Manager multi-model choices in sync with the generator. */
   useEffect(() => {
@@ -313,7 +338,7 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
 
     try {
       const res = await startVideoGeneration({
-        prompt: prompt.trim(),
+        prompt: buildLoraPrompt(prompt.trim(), videoLoras),
         negative_prompt: negativePrompt.trim(),
         model: selectedModel,
         vae: vaeFile || null,
@@ -330,6 +355,9 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
         cfg_scale: Number(cfgScale),
         seed: Number(seed),
         sampler,
+        scheduler,
+        clip_skip: Number(clipSkip) || 1,
+        guidance: Number(guidance) || 0,
         mode,
         input_image: inputImage?.file || inputImage,
       });
@@ -374,6 +402,7 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
   }, [selectedModel, prompt, negativePrompt, vaeFile, clipFile, t5File,
       conditionerFile, audioFile, interpolatorFile,
       width, height, frameCount, fps, steps, cfgScale, seed, sampler,
+      scheduler, clipSkip, guidance, videoLoras,
       showAlert, refresh]);
 
   const stopGeneration = useCallback(async () => {
@@ -580,179 +609,14 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
             />
           </div>
 
-          {/* Main Model */}
-          <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-            <label style={{ fontSize:".75rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>Main Model</label>
-            <select
-              value={selectedModel}
-              onChange={e => setSelectedModel(e.target.value)}
-              style={{ padding:"8px 10px", borderRadius:8, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface-variant)", color:"var(--md-sys-color-on-surface)", fontSize:".84rem" }}
-            >
-              <option value="">— Select model —</option>
-              {mainModels.map(m => (
-                <option key={m.filename} value={m.filename}>
-                  {m.displayName || m.filename} ({fmtBytes(m.sizeBytes)})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* WAN model warning — requires external VAE + T5 */}
-          {/wan/i.test(selectedModel) && (() => {
-            const missing = [];
-            if (!vaeModels.length && !vaeFile) missing.push("VAE (wan_2.1_vae.safetensors)");
-            if (!t5Models.length && !t5File) missing.push("T5 encoder (umt5-xxl-encoder-Q8_0.gguf)");
-            if (!missing.length) return null;
-            return (
-              <div style={{
-                padding:"9px 11px", borderRadius:8, fontSize:".76rem", lineHeight:1.5,
-                background:"rgba(251,191,36,.12)", border:"1px solid rgba(251,191,36,.3)",
-                color:"var(--md-sys-color-on-surface)"
-              }}>
-                <div style={{marginBottom:6}}>
-                  <strong>WAN model detected.</strong> It requires separate component files.
-                  {missing.length > 0 && (
-                    <span> Missing: {missing.join(", ")}.</span>
-                  )}
-                </div>
-                <div style={{display:"flex", gap:6, flexWrap:"wrap", marginTop:4}}>
-                  {!vaeModels.length && !vaeFile && (
-                    <button className="m3-btn m3-btn-outlined" style={{fontSize:".74rem", padding:"4px 9px"}} onClick={() => startCompanionDownload("vae", WAN_VAE_URL, "wan_2.1_vae.safetensors")} disabled={downloadingCompanion !== null}>
-                      <Download size={11}/>
-                      <span>{downloadingCompanion === "vae" ? "Downloading VAE…" : "Download VAE"}</span>
-                    </button>
-                  )}
-                  {!t5Models.length && !t5File && (
-                    <button className="m3-btn m3-btn-outlined" style={{fontSize:".74rem", padding:"4px 9px"}} onClick={() => startCompanionDownload("t5", WAN_T5_URL, "umt5-xxl-encoder-Q8_0.gguf")} disabled={downloadingCompanion !== null}>
-                      <Download size={11}/>
-                      <span>{downloadingCompanion === "t5" ? "Downloading T5…" : "Download T5"}</span>
-                    </button>
-                  )}
-                  {!clipModels.length && !clipFile && (
-                    <button className="m3-btn m3-btn-outlined" style={{fontSize:".74rem", padding:"4px 9px"}} onClick={() => startCompanionDownload("clip", WAN_CLIP_URL, "clip_vision.safetensors")} disabled={downloadingCompanion !== null}>
-                      <Download size={11}/>
-                      <span>{downloadingCompanion === "clip" ? "Downloading CLIP…" : "Download CLIP"}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* ── Split-Model Pipeline: VAE / Text Encoder / T5 ──────
-              High priority — always visible, not buried in Advanced.
-              Leave all three empty to run a single self-contained
-              checkpoint (e.g. CyberRealistic). Set any of them to run
-              a split pipeline (e.g. ernie-image-turbo + flux2-vae +
-              ministral text encoder). ─────────────────────────────── */}
           <div style={{
-            border:"1px solid var(--border-color)", borderRadius:10,
-            padding:"11px 12px", display:"flex", flexDirection:"column", gap:10,
-            background:"var(--md-sys-color-surface-variant)"
+            fontSize:".72rem", color:"var(--md-sys-color-outline)",
+            border:"1px dashed var(--border-color)", borderRadius:8, padding:"8px 10px"
           }}>
-            <div style={{ display:"flex", alignItems:"center", gap:6 }}>
-              <Layers size={13} style={{ color:"var(--md-sys-color-primary)" }}/>
-              <span style={{ fontSize:".76rem", fontWeight:700, color:"var(--md-sys-color-on-surface)" }}>
-                Split-Model Pipeline
-              </span>
-              <span style={{ fontSize:".66rem", color:"var(--md-sys-color-outline)" }}>
-                (optional — leave blank for a single-file checkpoint)
-              </span>
-            </div>
-
-            <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-              <label style={{ display:"flex", alignItems:"center", gap:6, fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>
-                VAE
-                {vaeModels.length === 0 && (
-                  <button className="m3-btn m3-btn-text" style={{fontSize:".68rem", padding:"1px 6px", minHeight:0, color:"var(--md-sys-color-primary)"}} onClick={() => startCompanionDownload("vae", WAN_VAE_URL, "wan_2.1_vae.safetensors")} disabled={downloadingCompanion !== null}>
-                    <Download size={10}/> {downloadingCompanion === "vae" ? "…" : "Download"}
-                  </button>
-                )}
-              </label>
-              <select value={vaeFile} onChange={e => setVaeFile(e.target.value)}
-                style={{ padding:"7px 9px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}>
-                <option value="">— None (single checkpoint) —</option>
-                {vaeModels.map(m => <option key={m.filename} value={m.filename}>{m.displayName||m.filename} ({fmtBytes(m.sizeBytes)})</option>)}
-              </select>
-            </div>
-
-            <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-              <label style={{ display:"flex", alignItems:"center", gap:6, fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>
-                Text Encoder / CLIP
-                {clipModels.length === 0 && (
-                  <button className="m3-btn m3-btn-text" style={{fontSize:".68rem", padding:"1px 6px", minHeight:0, color:"var(--md-sys-color-primary)"}} onClick={() => startCompanionDownload("clip", WAN_CLIP_URL, "clip_vision.safetensors")} disabled={downloadingCompanion !== null}>
-                    <Download size={10}/> {downloadingCompanion === "clip" ? "…" : "Download"}
-                  </button>
-                )}
-              </label>
-              <select value={clipFile} onChange={e => setClipFile(e.target.value)}
-                style={{ padding:"7px 9px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}>
-                <option value="">— None (single checkpoint) —</option>
-                {clipModels.map(m => <option key={m.filename} value={m.filename}>{m.displayName||m.filename} ({fmtBytes(m.sizeBytes)})</option>)}
-              </select>
-            </div>
-
-            <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-              <label style={{ display:"flex", alignItems:"center", gap:6, fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>
-                T5 Encoder
-                {t5Models.length === 0 && (
-                  <button className="m3-btn m3-btn-text" style={{fontSize:".68rem", padding:"1px 6px", minHeight:0, color:"var(--md-sys-color-primary)"}} onClick={() => startCompanionDownload("t5", WAN_T5_URL, "umt5-xxl-encoder-Q8_0.gguf")} disabled={downloadingCompanion !== null}>
-                    <Download size={10}/> {downloadingCompanion === "t5" ? "…" : "Download"}
-                  </button>
-                )}
-              </label>
-              <select value={t5File} onChange={e => setT5File(e.target.value)}
-                style={{ padding:"7px 9px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}>
-                <option value="">— None (single checkpoint) —</option>
-                {t5Models.map(m => <option key={m.filename} value={m.filename}>{m.displayName||m.filename} ({fmtBytes(m.sizeBytes)})</option>)}
-              </select>
-            </div>
-
-            <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-              <label style={{ fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>
-                Condition Processing Network
-                <span style={{ fontSize:".64rem", fontWeight:400, marginLeft:4, color:"var(--md-sys-color-outline)" }}>(LoRA / IP-Adapter / ControlNet)</span>
-              </label>
-              <select value={conditionerFile} onChange={e => setConditionerFile(e.target.value)}
-                style={{ padding:"7px 9px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}>
-                <option value="">— None (optional) —</option>
-                {conditionerModels.map(m => <option key={m.filename} value={m.filename}>{m.displayName||m.filename} ({fmtBytes(m.sizeBytes)})</option>)}
-              </select>
-            </div>
-
-            <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-              <label style={{ fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>
-                Audio Generator
-                <span style={{ fontSize:".64rem", fontWeight:400, marginLeft:4, color:"var(--md-sys-color-outline)" }}>(optional — video soundtrack)</span>
-              </label>
-              <select value={audioFile} onChange={e => setAudioFile(e.target.value)}
-                style={{ padding:"7px 9px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}>
-                <option value="">— None (optional) —</option>
-                {audioModels.map(m => <option key={m.filename} value={m.filename}>{m.displayName||m.filename} ({fmtBytes(m.sizeBytes)})</option>)}
-              </select>
-            </div>
-
-            <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-              <label style={{ fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>
-                Frame Interpolator / Upscaler
-                <span style={{ fontSize:".64rem", fontWeight:400, marginLeft:4, color:"var(--md-sys-color-outline)" }}>(optional — enhance output)</span>
-              </label>
-              <select value={interpolatorFile} onChange={e => setInterpolatorFile(e.target.value)}
-                style={{ padding:"7px 9px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}>
-                <option value="">— None (optional) —</option>
-                {interpolatorModels.map(m => <option key={m.filename} value={m.filename}>{m.displayName||m.filename} ({fmtBytes(m.sizeBytes)})</option>)}
-              </select>
-            </div>
-
-            {(vaeFile || clipFile || t5File || conditionerFile || audioFile || interpolatorFile) && (
-              <div style={{
-                fontSize:".7rem", color:"var(--md-sys-color-primary)",
-                background:"rgba(99,102,241,.08)", borderRadius:6, padding:"5px 8px"
-              }}>
-                ✓ Split pipeline active — will run <code>--diffusion-model</code> + companion components
-              </div>
-            )}
+            Model, VAE, text encoder and other component files are chosen in Model Manager → Video.
+            Changing one there switches this generator to it.
           </div>
+
 
           {/* Resolution */}
           <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
@@ -866,6 +730,70 @@ export default function VideoGenerator({ showAlert, showConfirm, onNavigate, vid
                     </button>
                   </div>
                 </div>
+              </div>
+
+              {/* Scheduler + CLIP skip + guidance */}
+              <div style={{ display:"flex", gap:10 }}>
+                <div style={{ flex:1, display:"flex", flexDirection:"column", gap:4 }}>
+                  <label style={{ fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>Scheduler</label>
+                  <select value={scheduler} onChange={e => updateVs("scheduler", e.target.value)}
+                    style={{ padding:"7px 9px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface-variant)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}>
+                    {SCHEDULERS.map(s => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                </div>
+                <div style={{ width:82, display:"flex", flexDirection:"column", gap:4 }}>
+                  <label style={{ fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>CLIP skip</label>
+                  <input type="number" min={1} max={12} value={clipSkip}
+                    onChange={e => updateVs("clipSkip", Math.max(1, parseInt(e.target.value) || 1))}
+                    style={{ padding:"6px 8px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface-variant)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}
+                  />
+                </div>
+                <div style={{ width:96, display:"flex", flexDirection:"column", gap:4 }}>
+                  <label style={{ fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>Guidance</label>
+                  <input type="number" min={0} max={30} step={0.5} value={guidance}
+                    onChange={e => updateVs("guidance", Math.max(0, parseFloat(e.target.value) || 0))}
+                    style={{ padding:"6px 8px", borderRadius:7, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface-variant)", color:"var(--md-sys-color-on-surface)", fontSize:".82rem" }}
+                  />
+                </div>
+              </div>
+
+              {/* LoRA multi-select */}
+              <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
+                <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+                  <label style={{ fontSize:".74rem", fontWeight:600, color:"var(--md-sys-color-on-surface-variant)" }}>
+                    LoRA ({videoLoras.length} selected)
+                  </label>
+                  <button onClick={() => listLoras().then(setAvailableLoras).catch(() => {})}
+                    style={{ background:"none", border:"none", color:"var(--md-sys-color-primary)", cursor:"pointer", fontSize:".74rem", fontWeight:600, padding:0 }}>
+                    Refresh
+                  </button>
+                </div>
+                {availableLoras.length === 0 ? (
+                  <span style={{ fontSize:".72rem", color:"var(--md-sys-color-outline)" }}>No LoRA files in app/models/ yet.</span>
+                ) : (
+                  <div style={{ display:"flex", flexDirection:"column", gap:3, maxHeight:150, overflowY:"auto" }}>
+                    {availableLoras.map(lora => {
+                      const picked = videoLoras.find(l => l.name === lora.name);
+                      return (
+                        <div key={lora.name} style={{ display:"flex", alignItems:"center", gap:8 }}>
+                          <input type="checkbox" checked={Boolean(picked)} onChange={() => {
+                            const next = picked
+                              ? videoLoras.filter(l => l.name !== lora.name)
+                              : [...videoLoras, { name: lora.name, weight: 0.8 }];
+                            updateVs("loras", next);
+                          }} />
+                          <span title={lora.name} style={{ flex:1, minWidth:0, fontSize:".74rem", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{lora.name}</span>
+                          {picked && (
+                            <input type="number" min={-2} max={2} step={0.05} value={picked.weight}
+                              onChange={e => updateVs("loras", videoLoras.map(l => l.name === lora.name ? { ...l, weight: parseFloat(e.target.value) || 0 } : l))}
+                              style={{ width:60, padding:"3px 6px", borderRadius:6, border:"1px solid var(--border-color)", background:"var(--md-sys-color-surface-variant)", color:"var(--md-sys-color-on-surface)", fontSize:".74rem" }}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}

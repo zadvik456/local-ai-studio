@@ -110,6 +110,10 @@ function App() {
     standardSteps: 20,
     cfgScale: 7.0,
     sampler: "euler_a",
+    scheduler: "auto",
+    clipSkip: 1,
+    guidance: 0,
+    loras: [],
     seed: -1,
     denoisingStrength: 0.7,
     useGpu: true,
@@ -164,9 +168,11 @@ function App() {
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
+        delete parsed.mmap;
         return {
           ...parsed,
           enableThinking: parsed.enableThinking === true,
+          useWeb: parsed.useWeb === true,
           maxTokens: !parsed.maxTokens || parsed.maxTokens === 384 ? 1024 : parsed.maxTokens,
           responseTokenMode: parsed.responseTokenMode || "auto",
           performanceProfile: parsed.performanceProfile || "auto",
@@ -186,6 +192,7 @@ function App() {
       systemPrompt: "You are a helpful local AI assistant.",
       threads: Math.max(4, Math.min(16, (navigator.hardwareConcurrency || 4) - 2)),
       enableThinking: false,
+      useWeb: false,
       // New performance settings
       gpuLayers: -1,
       maxTokens: 1024,
@@ -260,7 +267,7 @@ function App() {
     mode: "text-to-video", hardware: "auto", performanceProfile: "balanced",
     vaeTiling: true, vaeOnCpu: false, useFlashAttn: true,
     width: 832, height: 480, frameCount: 33, fps: 16, steps: 20, cfgScale: 6,
-    seed: -1, sampler: "euler", inputImage: null,
+    seed: -1, sampler: "euler", scheduler: "auto", clipSkip: 1, guidance: 0, loras: [], inputImage: null,
   };
   const [videoSettings, setVideoSettings] = useState(() => {
     const saved = localStorage.getItem("videoSettings");

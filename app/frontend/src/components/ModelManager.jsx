@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   RefreshCw, Image as ImageIcon, Layers, Play, Square, Database,
-  AlertTriangle, Loader2, CheckCircle, HardDrive, File as FileIcon,
+  AlertTriangle, Loader2, CheckCircle, CheckCircle2, HardDrive, File as FileIcon,
   Film, Mic, Volume2, MessagesSquare, Download, Upload,
   Trash2, Info, Cpu, Search, Globe, ChevronDown,
 } from "lucide-react";
@@ -16,7 +16,7 @@ import {
   getLlmStatus, listLlmModels, startLlm, stopLlm,
   downloadLlmModel, importLlmModel, deleteLlmModel,
   searchHuggingFaceModels,
-  downloadModel, deleteModel, importModelFile,
+  downloadModel, deleteModel, importModelFile, listLoras,
   getDownloadProgress,
 } from "../services/api";
 
@@ -94,6 +94,13 @@ function fmtBytes(bytes) {
   if (n <= 0) return "";
   if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
   return `${Math.max(1, Math.round(n / 1048576))} MB`;
+}
+
+/* Bytes per second → "840 KB/s" or "1.6 MB/s". */
+function fmtSpeed(bytesPerSec) {
+  const n = Number(bytesPerSec) || 0;
+  if (n <= 0) return "";
+  return n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB/s` : `${Math.max(1, Math.round(n / 1024))} KB/s`;
 }
 
 function Switch({ checked, onChange, disabled }) {
@@ -435,7 +442,7 @@ function TtsLibrary({ download, busy }) {
 function ModelManager(props) {
   const {
     activeModel, setActiveModel, serverRunning, setServerRunning,
-    constraints, showAlert: _showAlert, ttsSettings, setTtsSettings,
+    constraints, setConstraints, showAlert: _showAlert, ttsSettings, setTtsSettings,
     videoSettings, setVideoSettings,
   } = props;
 
@@ -495,6 +502,11 @@ function ModelManager(props) {
 
   /* Shared download progress */
   const [download, setDownload] = useState(null);
+  /* Import progress (file name, %, MB/GB) */
+  const [importState, setImportState] = useState(null);
+  /* LoRA files for the image generator */
+  const [loras, setLoras] = useState([]);
+  const [loraFilter, setLoraFilter] = useState("");
   const videoInput = useRef(null);
   const speechInput = useRef(null);
   const ttsInput = useRef(null);
@@ -758,15 +770,16 @@ function ModelManager(props) {
     if (tab === "speech") loadSpeech();
     if (tab === "tts") loadTts();
     if (tab === "text") loadLlm();
-    if (tab === "installed") { loadVideo(); loadSpeech(); loadTts(); loadLlm(); }
+    if (tab === "installed") { loadModels(); loadVideo(); loadSpeech(); loadTts(); loadLlm(); }
   }, [tab, loadVideo, loadSpeech, loadTts, loadLlm]);
 
   useEffect(() => {
     if (activeModel) setSelectedModel(activeModel);
   }, [activeModel]);
 
-  const refreshAll = useCallback(() => {
-    loadModels(); loadVideo(); loadSpeech(); loadTts(); loadLlm();
+  const refreshAll = useCallback(async () => {
+    await Promise.allSettled([loadModels(), loadVideo(), loadSpeech(), loadTts(), loadLlm()]);
+    try { window.dispatchEvent(new CustomEvent("localai-models-changed")); } catch (_) {}
   }, [loadModels, loadVideo, loadSpeech, loadTts, loadLlm]);
 
   /* Poll the shared download progress while a model downloads. */
@@ -774,13 +787,25 @@ function ModelManager(props) {
     if (!download?.filename) return undefined;
     const timer = setInterval(async () => {
       const p = await getDownloadProgress(download.filename);
+      if (p?.status === "error") {
+        setDownload(null);
+        fail(p.error || "Download failed.");
+        refreshAll();
+        return;
+      }
       if (!p || !p.active) {
         setDownload(null);
         clearInterval(timer);
         refreshAll();
         return;
       }
-      setDownload((cur) => (cur ? { ...cur, progress: Math.round(p.progress || 0), status: p.status || "downloading" } : cur));
+      setDownload((cur) => (cur ? {
+        ...cur,
+        progress: Number(p.progress || 0),
+        speed: Number(p.speed || 0),
+        eta: Number(p.eta || 0),
+        status: p.status || "downloading",
+      } : cur));
     }, 1500);
     return () => clearInterval(timer);
   }, [download?.filename, refreshAll]);
@@ -798,22 +823,66 @@ function ModelManager(props) {
     }
   };
 
+  // Import shows its own bar: file name, %, MB/GB sent and speed. The server
+  // registers the file before this answers, so the list reloads with it.
   const runImport = async (ref, fn) => {
     const file = ref.current?.files?.[0];
     if (!file) return;
     setBusy("import");
     setError("");
+    const startedAt = Date.now();
+    setImportState({
+      name: file.name, percent: 0, loaded: 0, total: file.size,
+      speed: 0, eta: 0, status: "Starting import…", done: false,
+    });
+    const onProgress = (info) => {
+      const loaded = Math.round((Number(info?.progress) || 0) / 100 * file.size);
+      setImportState({
+        name: file.name,
+        percent: Math.max(0, Math.min(100, Number(info?.progress) || 0)),
+        loaded,
+        total: file.size,
+        speed: Number(info?.speed_mb_s) || 0,
+        eta: Number(info?.eta_secs) || 0,
+        status: info?.status || "Copying to the models folder…",
+        done: false,
+      });
+    };
     try {
-      await fn(file);
-      report(`Imported ${file.name}.`);
+      await fn(file, onProgress);
+      const secs = Math.max(0.1, (Date.now() - startedAt) / 1000);
+      setImportState({
+        name: file.name, percent: 100, loaded: file.size, total: file.size,
+        speed: file.size / secs / (1024 * 1024), eta: 0, status: "Imported", done: true,
+      });
+      report(`Imported ${file.name} (${fmtBytes(file.size)}).`);
       if (ref.current) ref.current.value = "";
-      refreshAll();
+      await refreshAll();
+      setTimeout(() => setImportState((cur) => (cur?.name === file.name && cur?.done ? null : cur)), 6000);
     } catch (e) {
+      setImportState(null);
       fail(e);
     } finally {
       setBusy("");
     }
   };
+
+  /* LoRA selection for the image generator (kept with the model settings). */
+  const selectedLoras = Array.isArray(constraints?.loras) ? constraints.loras : [];
+  const setSelectedLoras = (next) => setConstraints?.((prev) => ({ ...(prev || {}), loras: next }));
+  const toggleLora = (name) => {
+    const exists = selectedLoras.find((l) => l.name === name);
+    setSelectedLoras(exists
+      ? selectedLoras.filter((l) => l.name !== name)
+      : [...selectedLoras, { name, weight: 0.8 }]);
+  };
+  const setLoraWeight = (name, weight) => {
+    setSelectedLoras(selectedLoras.map((l) => (l.name === name ? { ...l, weight } : l)));
+  };
+  const refreshLoras = useCallback(() => {
+    listLoras().then(setLoras).catch(() => setLoras([]));
+  }, []);
+  useEffect(() => { refreshLoras(); }, [refreshLoras]);
 
   const deleteRow = async (label, fn, filename, reload) => {
     const yes = await ask("Delete file", `Delete ${label}?`);
@@ -822,7 +891,8 @@ function ModelManager(props) {
     try {
       await fn(filename);
       report(`Deleted ${label}.`);
-      reload();
+      await reload();
+      await refreshAll();
     } catch (e) {
       fail(e);
     }
@@ -911,8 +981,9 @@ function ModelManager(props) {
   const muted = { fontSize: ".78rem", opacity: 0.7 };
   const grid = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12 };
 
-  const installedImageModels = companionFiles.filter((m) => m.detectedKind === "image" || !m.detectedKind);
-  const visibleImage = installedImageModels.filter((m) => !imageFilter.trim() || m.filename.toLowerCase().includes(imageFilter.trim().toLowerCase()));
+  // List every file in app/models so a newly imported model never disappears
+  // because its header type could not be detected.
+  const visibleImage = companionFiles.filter((m) => !imageFilter.trim() || m.filename.toLowerCase().includes(imageFilter.trim().toLowerCase()));
   const installedSpeech = speechModels.filter((m) => m.installed);
   const installedTts = ttsModels.filter((m) => m.installed !== false && !m.invalid);
   const visibleTts = installedTts.filter((m) => !ttsFilter.trim() || String(m.name || m.filename).toLowerCase().includes(ttsFilter.trim().toLowerCase()));
@@ -1030,6 +1101,36 @@ function ModelManager(props) {
         </div>
       ))}
 
+      {importState && (
+        <div style={{
+          marginBottom: 16, padding: "10px 14px", borderRadius: 10,
+          background: "var(--md-sys-color-surface-variant)", border: "1px solid var(--border-color)",
+        }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: ".8rem", marginBottom: 6, flexWrap: "wrap" }}>
+            {importState.done
+              ? <CheckCircle2 size={14} style={{ color: "#059669" }} />
+              : <Loader2 size={14} className="progress-spinner" />}
+            <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", maxWidth: 360 }} title={importState.name}>
+              {importState.name}
+            </span>
+            <span>{importState.percent.toFixed(1)}%</span>
+            <span style={{ opacity: 0.7 }}>
+              {fmtBytes(importState.loaded)} / {fmtBytes(importState.total)}
+            </span>
+            {!importState.done && importState.speed > 0 && (
+              <span style={{ opacity: 0.7 }}>{importState.speed.toFixed(1)} MB/s</span>
+            )}
+            {!importState.done && importState.eta > 0 && (
+              <span style={{ opacity: 0.7, marginLeft: "auto" }}>{Math.ceil(importState.eta)}s left</span>
+            )}
+          </div>
+          <div style={{ height: 5, borderRadius: 9999, background: "var(--border-color)", overflow: "hidden" }}>
+            <div style={{ height: "100%", width: `${Math.max(1, importState.percent)}%`, background: importState.done ? "#059669" : "var(--md-sys-color-primary)", transition: "width .3s" }} />
+          </div>
+          <div style={{ fontSize: ".72rem", opacity: 0.7, marginTop: 4 }}>{importState.status}</div>
+        </div>
+      )}
+
       {download && (
         <div style={{
           marginBottom: 16, padding: "10px 14px", borderRadius: 10,
@@ -1037,10 +1138,14 @@ function ModelManager(props) {
         }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: ".8rem", marginBottom: 6 }}>
             <Loader2 size={14} className="progress-spinner" />
-            <span>Downloading {download.filename} — {download.progress}%</span>
+            <span>
+              Downloading {download.filename} — {Number(download.progress || 0).toFixed(1)}%
+              {download.speed > 0 ? ` · ${fmtSpeed(download.speed)}` : ""}
+              {download.eta > 0 ? ` · about ${Math.max(1, Math.round(download.eta / 60))} min left` : ""}
+            </span>
           </div>
           <div style={{ height: 4, borderRadius: 9999, background: "var(--border-color)", overflow: "hidden" }}>
-            <div style={{ height: "100%", width: `${Math.max(2, download.progress)}%`, background: "var(--md-sys-color-primary)", transition: "width .3s" }} />
+            <div style={{ height: "100%", width: `${Math.max(2, Math.min(100, download.progress || 0))}%`, background: "var(--md-sys-color-primary)", transition: "width .3s" }} />
           </div>
         </div>
       )}
@@ -1150,7 +1255,7 @@ function ModelManager(props) {
                 type="file"
                 accept=".safetensors,.ckpt,.gguf,.pt,.pth"
                 style={{ display: "none" }}
-                onChange={() => runImport(imageInput, (file) => importModelFile(file))}
+                onChange={() => runImport(imageInput, (file, onProgress) => importModelFile(file, onProgress))}
               />
             </div>
             {!visibleImage.length && <div style={muted}>No image files yet.</div>}
@@ -1158,7 +1263,7 @@ function ModelManager(props) {
               <ModelRow
                 key={m.filename}
                 title={m.filename}
-                subtitle={`${m.size || m.sizeBytes || ""}${m.type ? ` · ${m.type}` : ""}`}
+                subtitle={`${m.size || m.sizeBytes || ""}${m.type ? ` · ${m.type}` : ""}${m.detectedKind && m.detectedKind !== "image" ? ` · ${m.detectedKind}` : ""}`}
                 badge={activeModel === m.filename ? <Seal tone="good">loaded</Seal> : null}
               >
                 <button className="m3-btn m3-btn-outlined" style={{ padding: 6 }} onClick={() => deleteRow(m.filename, deleteModel, m.filename, loadModels)}>
@@ -1183,6 +1288,64 @@ function ModelManager(props) {
                 )}
               </ModelRow>
             ))}
+          </div>
+
+          <div className="m3-card">
+            <div className="m3-card-title"><Layers size={18} /> LoRA image models</div>
+            <div style={{ ...muted, marginBottom: 10 }}>
+              Drop LoRA files in <code>app/lora-image-models</code>. Pick one or more here; the Image
+              Generator adds them to every prompt. The weight is the strength of each LoRA.
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
+              <div style={{ flex: "1 1 220px" }}>
+                <LibraryFilter value={loraFilter} onChange={setLoraFilter} placeholder="Filter LoRA files…" />
+              </div>
+              <button className="m3-btn m3-btn-outlined" onClick={refreshLoras}>
+                <RefreshCw size={15} /><span>Refresh</span>
+              </button>
+              {selectedLoras.length > 0 && (
+                <button className="m3-btn m3-btn-text" onClick={() => setSelectedLoras([])}>
+                  <span>Clear ({selectedLoras.length})</span>
+                </button>
+              )}
+            </div>
+            {loras.length === 0 ? (
+              <div style={muted}>No LoRA files yet. Put .safetensors files in app/lora-image-models.</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 260, overflowY: "auto" }}>
+                {loras
+                  .filter((l) => !loraFilter.trim() || l.name.toLowerCase().includes(loraFilter.trim().toLowerCase()))
+                  .map((lora) => {
+                    const picked = selectedLoras.find((l) => l.name === lora.name);
+                    return (
+                      <div
+                        key={lora.name}
+                        style={{
+                          display: "flex", alignItems: "center", gap: 10, padding: "6px 8px",
+                          borderRadius: 8,
+                          background: picked ? "var(--md-sys-color-surface-variant)" : "transparent",
+                          border: "1px solid " + (picked ? "var(--md-sys-color-primary)" : "transparent"),
+                        }}
+                      >
+                        <input type="checkbox" checked={Boolean(picked)} onChange={() => toggleLora(lora.name)} />
+                        <span style={{ flex: 1, minWidth: 0, fontSize: ".78rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={lora.name}>
+                          {lora.name}
+                        </span>
+                        <span style={{ fontSize: ".7rem", opacity: 0.6 }}>{lora.sizeLabel || fmtBytes(lora.size)}</span>
+                        {picked && (
+                          <input
+                            type="number" className="m3-input" min={-2} max={2} step={0.05}
+                            value={picked.weight}
+                            onChange={(e) => setLoraWeight(lora.name, parseFloat(e.target.value) || 0)}
+                            style={{ width: 70, height: 28, padding: "0 6px" }}
+                            title="LoRA weight"
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
           </div>
 
           <HfLibrary
@@ -1261,7 +1424,7 @@ function ModelManager(props) {
               <button className="m3-btn m3-btn-outlined" onClick={() => videoInput.current?.click()} disabled={busy === "import"}>
                 <Upload size={15} /><span>Import file</span>
               </button>
-              <input ref={videoInput} type="file" accept=".safetensors,.gguf,.ckpt,.bin,.pth,.pt" style={{ display: "none" }} onChange={() => runImport(videoInput, importVideoModel)} />
+              <input ref={videoInput} type="file" accept=".safetensors,.gguf,.ckpt,.bin,.pth,.pt" style={{ display: "none" }} onChange={() => runImport(videoInput, (file, onProgress) => importVideoModel(file, onProgress))} />
             </div>
 
             {!videoModels.length && <div style={muted}>No video models in app/video-models yet. Download one below.</div>}
@@ -1339,7 +1502,7 @@ function ModelManager(props) {
               <button className="m3-btn m3-btn-outlined" onClick={() => speechInput.current?.click()} disabled={busy === "import"}>
                 <Upload size={15} /><span>Import .bin</span>
               </button>
-              <input ref={speechInput} type="file" accept=".bin" style={{ display: "none" }} onChange={() => runImport(speechInput, importSpeechModel)} />
+              <input ref={speechInput} type="file" accept=".bin" style={{ display: "none" }} onChange={() => runImport(speechInput, (file, onProgress) => importSpeechModel(file, onProgress))} />
             </div>
             {!installedSpeech.length && <div style={muted}>No speech models in app/speech-models yet.</div>}
             {installedSpeech.map((m) => (
@@ -1510,7 +1673,7 @@ function ModelManager(props) {
               <button className="m3-btn m3-btn-outlined" onClick={() => ttsInput.current?.click()} disabled={busy === "import"}>
                 <Upload size={15} /><span>Import .gguf</span>
               </button>
-              <input ref={ttsInput} type="file" accept=".gguf" style={{ display: "none" }} onChange={() => runImport(ttsInput, importTtsModel)} />
+              <input ref={ttsInput} type="file" accept=".gguf" style={{ display: "none" }} onChange={() => runImport(ttsInput, (file, onProgress) => importTtsModel(file, onProgress))} />
             </div>
             {!visibleTts.length && <div style={muted}>No TTS models in app/tts-models yet.</div>}
             {visibleTts.map((m) => (
@@ -1656,7 +1819,7 @@ function ModelManager(props) {
               <button className="m3-btn m3-btn-outlined" onClick={() => llmInput.current?.click()} disabled={busy === "import"}>
                 <Upload size={15} /><span>Import .gguf</span>
               </button>
-              <input ref={llmInput} type="file" accept=".gguf" style={{ display: "none" }} onChange={() => runImport(llmInput, importLlmModel)} />
+              <input ref={llmInput} type="file" accept=".gguf" style={{ display: "none" }} onChange={() => runImport(llmInput, (file, onProgress) => importLlmModel(file, onProgress))} />
             </div>
             {!llmModels.length && <div style={muted}>No text models in app/llm-models yet.</div>}
             {llmModels.map((m) => (
@@ -1775,18 +1938,32 @@ function ModelManager(props) {
             <div className="m3-card" key={group.folder}>
               <div className="m3-card-title"><Database size={18} /> {group.folder}</div>
               {!group.items.length && <div style={muted}>No files.</div>}
-              {group.items.map((m) => (
-                <ModelRow
-                  key={group.folder + m.filename}
-                  title={m.filename}
-                  subtitle={group.kind}
-                  badge={activeModel === m.filename && group.kind === "image" ? <Seal tone="good">loaded</Seal> : null}
-                >
-                  <span style={{ ...muted, display: "flex", alignItems: "center", gap: 4 }}>
-                    <HardDrive size={12} /> {m.size || m.sizeBytes || ""}
-                  </span>
-                </ModelRow>
-              ))}
+              {group.items.map((m) => {
+                const deleteFn = { image: deleteModel, video: deleteVideoModel, speech: deleteSpeechModel, tts: deleteTtsModel, text: deleteLlmModel }[group.kind];
+                const reloadFn = { image: loadModels, video: loadVideo, speech: loadSpeech, tts: loadTts, text: loadLlm }[group.kind];
+                return (
+                  <ModelRow
+                    key={group.folder + m.filename}
+                    title={m.filename}
+                    subtitle={group.kind}
+                    badge={activeModel === m.filename && group.kind === "image" ? <Seal tone="good">loaded</Seal> : null}
+                  >
+                    <span style={{ ...muted, display: "flex", alignItems: "center", gap: 4 }}>
+                      <HardDrive size={12} /> {m.size || m.sizeBytes || ""}
+                    </span>
+                    {deleteFn && (
+                      <button
+                        className="m3-btn m3-btn-outlined"
+                        style={{ padding: 6 }}
+                        title={`Delete ${m.filename}`}
+                        onClick={() => deleteRow(m.filename, deleteFn, m.filename, reloadFn)}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    )}
+                  </ModelRow>
+                );
+              })}
             </div>
           ))}
         </>

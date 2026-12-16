@@ -318,7 +318,6 @@ export async function startServer(modelPath, constraints) {
       if (typeof s.offloadToCpu === "boolean") existingCompanions.offload_to_cpu = s.offloadToCpu;
       if (typeof s.eagerLoad === "boolean") existingCompanions.eager_load = s.eagerLoad;
       if (typeof s.batchedCfg === "boolean") existingCompanions.batched_cfg = s.batchedCfg;
-      if (typeof s.mmap === "boolean") existingCompanions.mmap = s.mmap;
       if (s.vaeTileSize) existingCompanions.vae_tile_size = s.vaeTileSize;
       if (s.vaeTileOverlap !== null && s.vaeTileOverlap !== undefined) existingCompanions.vae_tile_overlap = s.vaeTileOverlap;
     }
@@ -333,6 +332,9 @@ export async function startServer(modelPath, constraints) {
         steps:    constraints.steps    || 20,
         cfgScale: constraints.cfgScale || 7.0,
         sampler:  constraints.sampler  || "euler_a",
+        scheduler: constraints.scheduler || "auto",
+        clipSkip: constraints.clipSkip || 1,
+        guidance: constraints.guidance || null,
         threads:  constraints.threads  || 8,
         use_gpu:  constraints.useGpu !== false,
         backend_type: backendType,
@@ -355,7 +357,6 @@ export async function startServer(modelPath, constraints) {
         offload_to_cpu: constraints.offloadToCpu === true || existingCompanions.offload_to_cpu === true,
         eager_load: constraints.eagerLoad === true || existingCompanions.eager_load === true,
         batched_cfg: constraints.batchedCfg !== undefined ? constraints.batchedCfg !== false : existingCompanions.batched_cfg !== false,
-        mmap: constraints.mmap === true || existingCompanions.mmap === true,
         vae_tile_size: constraints.vaeTileSize || existingCompanions.vae_tile_size || null,
         vae_tile_overlap: constraints.vaeTileOverlap !== undefined && constraints.vaeTileOverlap !== null
           ? constraints.vaeTileOverlap
@@ -710,7 +711,6 @@ export async function startLlm(model, options = {}) {
       cacheTypeK: options.cacheTypeK,
       cacheTypeV: options.cacheTypeV,
       mlock: options.mlock,
-      mmap: options.mmap,
       cachePrompt: options.cachePrompt,
       defragThold: options.defragThold,
       batchSize: options.batchSize,
@@ -819,6 +819,7 @@ export async function streamChatWithLlm(messages, options = {}, onToken = () => 
       return "";
     };
 
+    let pendingError = null;
     const consumeEvent = (eventText) => {
       try {
         const data = eventText
@@ -835,11 +836,21 @@ export async function streamChatWithLlm(messages, options = {}, onToken = () => 
           ?.slice(6)
           .trim();
         const parsed = JSON.parse(data);
-        allRawData.push(parsed);
         if (eventName === "web_sources") {
           webSources = parsed.sources || [];
           return false;
         }
+        if (eventName === "status") {
+          if (typeof options.onStatus === "function") {
+            try { options.onStatus(parsed); } catch (_) {}
+          }
+          return false;
+        }
+        if (eventName === "error") {
+          pendingError = new Error(parsed.error || parsed.message || "The text model returned an error.");
+          return true;
+        }
+        allRawData.push(parsed);
         const choice = parsed.choices?.[0];
         const token = normalizeTextDelta(
           choice?.delta?.content ??
@@ -889,6 +900,7 @@ export async function streamChatWithLlm(messages, options = {}, onToken = () => 
     }
 
     if (!finished && buffer.trim()) consumeEvent(buffer);
+    if (pendingError) throw pendingError;
     if (!content && !reasoningContent) {
       if (attempt === 0) {
         await new Promise(r => setTimeout(r, 1000));
@@ -1389,6 +1401,9 @@ export async function generateImage(prompt, negativePrompt, constraints, activeM
     cfg_scale: constraints.cfgScale || 7.0,
     seed: constraints.seed === -1 ? Math.floor(Math.random() * 1000000) : constraints.seed,
     sampler: constraints.sampler || "euler_a",
+    scheduler: constraints.scheduler && constraints.scheduler !== "auto" ? constraints.scheduler : "",
+    clip_skip: Number(constraints.clipSkip) > 1 ? Math.trunc(Number(constraints.clipSkip)) : 0,
+    guidance: Number(constraints.guidance) > 0 ? Number(constraints.guidance) : 0,
     image: inputImageBase64 || null, // Image to image source (base64)
     denoising_strength: constraints.denoisingStrength || 0.7,
   };
@@ -1449,6 +1464,9 @@ export async function generateImage(prompt, negativePrompt, constraints, activeM
     seed:             payload.seed,
     sample_method:    payload.sampler || "euler_a",
   };
+  if (payload.scheduler) genBody.scheduler = payload.scheduler;
+  if (payload.clip_skip > 1) genBody.clip_skip = payload.clip_skip;
+  if (payload.guidance > 0) genBody.guidance = payload.guidance;
 
   // img2img — use AUTOMATIC1111-compatible /sdapi/v1/img2img
   if (isImg2Img) {
@@ -1466,6 +1484,9 @@ export async function generateImage(prompt, negativePrompt, constraints, activeM
       height:             payload.height,
       sampler_name:       payload.sampler || "euler_a",
       sample_method:      payload.sampler || "euler_a",
+      ...(payload.scheduler ? { scheduler: payload.scheduler } : {}),
+      ...(payload.clip_skip > 1 ? { clip_skip: payload.clip_skip } : {}),
+      ...(payload.guidance > 0 ? { guidance: payload.guidance } : {}),
       batch_size:         1,
       n_iter:             1,
       send_images:        true,
@@ -1531,6 +1552,28 @@ export async function generateImage(prompt, negativePrompt, constraints, activeM
       (err && err.message ? ` (${err.message})` : "") +
       ". Try restarting the backend from Model Manager, or check the terminal for a backend error."
     );
+  }
+}
+
+// ── LoRA helpers (multi-select in the image and video panels) ──────────────
+// sd.cpp reads LoRA files straight from the prompt as <lora:name:weight>.
+const LORA_TAG_RE = /<lora:[^>]+>/gi;
+
+export function buildLoraPrompt(prompt, loras) {
+  const clean = String(prompt || "").replace(LORA_TAG_RE, "").replace(/\s{2,}/g, " ").trim();
+  const tags = (Array.isArray(loras) ? loras : [])
+    .filter((l) => l && l.name && Number(l.weight) !== 0)
+    .map((l) => `<lora:${l.name}:${Number(l.weight) || 1}>`);
+  return [clean, ...tags].filter(Boolean).join(" ");
+}
+
+export async function listLoras() {
+  try {
+    const res = await fetch("/api/loras");
+    const data = await res.json();
+    return Array.isArray(data.loras) ? data.loras : [];
+  } catch (_) {
+    return [];
   }
 }
 
@@ -1792,6 +1835,18 @@ export async function getDownloadProgress(filename = "") {
   } catch (e) {
     console.error("Failed to get download progress:", e);
     return { active: false, error: e.message };
+  }
+}
+
+// Every download the server knows about (image, text, speech and voice models),
+// for the Downloads popup.
+export async function getDownloads() {
+  try {
+    const res = await fetch("/api/downloads");
+    const data = await res.json();
+    return Array.isArray(data.downloads) ? data.downloads : [];
+  } catch (_) {
+    return [];
   }
 }
 

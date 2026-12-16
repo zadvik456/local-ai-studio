@@ -236,6 +236,16 @@ export default function TextToSpeech({
     refreshVoices(selectedModel);
   }, [selectedModel, refreshVoices]);
 
+  /* Reload the model list at once after an import, download or delete. */
+  useEffect(() => {
+    const onModelsChanged = () => {
+      refresh().catch(() => {});
+      refreshVoices(selectedModel);
+    };
+    window.addEventListener("localai-models-changed", onModelsChanged);
+    return () => window.removeEventListener("localai-models-changed", onModelsChanged);
+  }, [refresh, refreshVoices, selectedModel]);
+
   useEffect(() => {
     if (!selectedOutput) return;
     setOutput(selectedOutput);

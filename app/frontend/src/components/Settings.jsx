@@ -293,7 +293,8 @@ function Settings({
   const EDITABLE_TEXT_KEYS = [
     "systemPrompt", "contextSize", "temperature", "responseTokenMode", 
     "maxTokens", "seed", "performanceProfile", "threads", 
-    "gpuLayers", "batchSize", "cacheTypeK", "cacheTypeV", "preferredBackend"
+    "gpuLayers", "batchSize", "cacheTypeK", "cacheTypeV", "preferredBackend",
+    "flashAttn", "mlock", "cachePrompt", "ubatchSize"
   ];
 
   const hasPendingChanges = textSettings && pendingTextSettings && EDITABLE_TEXT_KEYS.some(key => {
@@ -302,7 +303,10 @@ function Settings({
 
   const handleSaveTextSettings = async () => {
     try {
-      setTextSettings(pendingTextSettings);
+      // Never keep a legacy mmap option in the saved text settings.
+      const cleanSettings = { ...(pendingTextSettings || {}) };
+      delete cleanSettings.mmap;
+      setTextSettings(cleanSettings);
       if (llmStatus.ready) {
         await stopLlm();
         setLlmStatus((prev) => ({ ...prev, ready: false, running: false }));
@@ -2037,7 +2041,15 @@ function Settings({
                   <div className="m3-text-field">
                     <label className="m3-text-field-label">Sampler</label>
                     <select className="m3-input" value={vid.sampler} onChange={(e) => updateVideoSetting("sampler", e.target.value)}>
-                      {["euler","euler_a","dpm++2m","dpm++2mv2","lcm","heun"].map((s) => (
+                      {["euler","euler_a","heun","dpm2","dpm++2s_a","dpm++2m","dpm++2mv2","ipndm","ipndm_v","lcm","ddim_trailing","tcd","res_multistep","res_2s","er_sde","euler_cfg_pp","euler_a_cfg_pp","euler_ge","dpm++2m_sde","dpm++2m_sde_bt","lms"].map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="m3-text-field">
+                    <label className="m3-text-field-label">Scheduler</label>
+                    <select className="m3-input" value={vid.scheduler || "auto"} onChange={(e) => updateVideoSetting("scheduler", e.target.value)}>
+                      {["auto","discrete","karras","exponential","ays","gits","sgm_uniform","simple","smoothstep","kl_optimal","lcm","bong_tangent","ltx2","logit_normal","flux2","flux","beta","llada_image"].map((s) => (
                         <option key={s} value={s}>{s}</option>
                       ))}
                     </select>
@@ -2449,9 +2461,12 @@ function Settings({
                     fontSize: "0.7rem", fontWeight: 600, padding: "3px 9px", borderRadius: "999px",
                     color: meta.color, background: meta.bg, whiteSpace: "nowrap",
                   }}>{meta.label}</span>
-                  {targetErrors.length > 0 && (
-                    <div style={{ flexBasis: "100%", fontSize: "0.72rem", color: "#f85149" }}>
-                      {targetErrors[0].error}
+                  {(targetErrors.length > 0 || row.error) && (
+                    <div style={{
+                      flexBasis: "100%", fontSize: "0.72rem",
+                      color: row.status === "error" ? "#f85149" : "#d29922",
+                    }}>
+                      {targetErrors.length > 0 ? targetErrors[0].error : row.error}
                     </div>
                   )}
                 </div>

@@ -15,6 +15,7 @@ const { detectModelKindCached } = require("./model-kind.cjs");
 const { checkForUpdates, checkOnly } = require("./services/backend-update");
 const audioConvert = require("./services/audio-convert");
 const localApi = require("./routes/local-api");
+const scraperApi = require("./routes/scraper");
 const videoJobs = require("./services/video");
 const { DIRS: SERVICE_DIRS } = require("./services/env");
 
@@ -98,6 +99,8 @@ if (!fs.existsSync(MODELS)) {
   fs.mkdirSync(MODELS, { recursive: true });
 }
 const LLM_MODELS = path.join(ROOT, "app", "llm-models");
+// Every image/video LoRA lives here, so LoRA files stay out of the model list.
+const LORA_IMAGE_MODELS = path.join(ROOT, "app", "lora-image-models");
 if (!fs.existsSync(LLM_MODELS)) {
   fs.mkdirSync(LLM_MODELS, { recursive: true });
 }
@@ -121,6 +124,7 @@ const LLM_BACKEND_PATHS = {
 };
 const LLM_CONFIG_DIR = path.join(ROOT, "app", "config");
 const LLM_MODEL_SETTINGS_PATH = path.join(LLM_CONFIG_DIR, "llm-model-settings.json");
+const IMAGE_SETTINGS_PATH = path.join(LLM_CONFIG_DIR, "image-settings.json");
 const LLM_BENCHMARK_PATH = path.join(LLM_CONFIG_DIR, "llm-benchmarks.json");
 if (!fs.existsSync(LLM_CONFIG_DIR)) {
   fs.mkdirSync(LLM_CONFIG_DIR, { recursive: true });
@@ -300,7 +304,6 @@ let llmSettings = {
   cacheTypeK: "q8_0",
   cacheTypeV: "q8_0",
   mlock: false,
-  mmap: true,
   cachePrompt: true,
   defragThold: 0.1,
   batchSize: 512,
@@ -335,6 +338,9 @@ let currentSettings = {
   steps:    20,
   cfgScale: 7.0,
   sampler:  "euler_a",
+  scheduler: "auto",
+  clipSkip: 1,
+  guidance: null,
   threads:  8,
   useGpu:   true,
   backendType: "auto",
@@ -359,7 +365,6 @@ let currentSettings = {
   offloadToCpu: false,
   eagerLoad: false,
   batchedCfg: true,
-  mmap: false,
   vaeTileSize: null,
   vaeTileOverlap: null,
 };
@@ -369,6 +374,9 @@ const BACKEND_RESTART_SETTING_KEYS = [
   "steps",
   "cfgScale",
   "sampler",
+  "scheduler",
+  "clipSkip",
+  "guidance",
   "threads",
   "useGpu",
   "backendType",
@@ -391,7 +399,6 @@ const BACKEND_RESTART_SETTING_KEYS = [
   "offloadToCpu",
   "eagerLoad",
   "batchedCfg",
-  "mmap",
   "vaeTileSize",
   "vaeTileOverlap",
 ];
@@ -401,7 +408,7 @@ function normalizeBackendSettingValue(key, value) {
   if (key === "model") return path.resolve(String(value));
   if (["steps", "threads", "width", "height", "vaeTileSize"].includes(key)) return parseInt(value);
   if (["cfgScale", "vaeTileOverlap"].includes(key)) return Math.round(parseFloat(value) * 1000) / 1000;
-  if (["useGpu", "vaeTiling", "vaeOnCpu", "flashAttn", "diffusionModel", "offloadToCpu", "eagerLoad", "batchedCfg", "mmap"].includes(key)) return Boolean(value);
+  if (["useGpu", "vaeTiling", "vaeOnCpu", "flashAttn", "diffusionModel", "offloadToCpu", "eagerLoad", "batchedCfg"].includes(key)) return Boolean(value);
   return String(value);
 }
 
@@ -1473,7 +1480,6 @@ function getHardwareSpecs() {
       cacheTypeV: "q4_0",
       flashAttn: true,
       mlock: true,
-      mmap: true,
       cachePrompt: true,
       batchSize: 256,
       ubatchSize: 256,
@@ -1487,7 +1493,6 @@ function getHardwareSpecs() {
       cacheTypeV: "q8_0",
       flashAttn: true,
       mlock: false,
-      mmap: true,
       cachePrompt: true,
       batchSize: 512,
       ubatchSize: 512,
@@ -1501,7 +1506,6 @@ function getHardwareSpecs() {
       cacheTypeV: "q8_0",
       flashAttn: true,
       mlock: false,
-      mmap: true,
       cachePrompt: true,
       batchSize: 1024,
       ubatchSize: 1024,
@@ -1993,7 +1997,7 @@ function getLlmBackendProbe(force = false) {
     ? { system: -1, cuda: 0, hip: 1, vulkan: 2, sycl: 3, metal: 4, cpu: 9 }
     : osPlatform === "darwin"
       ? { system: -1, metal: 0, cpu: 9 }
-      : { system: -1, cuda: 0, rocm: 1, sycl: 2, cpu: 3, vulkan: 4 };
+      : { system: -1, cuda: 0, rocm: 1, sycl: 2, vulkan: 3, cpu: 9 };
 
   const available = probed
     .filter((item) => item.installed && item.detected)
@@ -4086,13 +4090,12 @@ function buildLlmLoadProfiles(settings = {}, backend = {}) {
     {
       name: "safe",
       contextSize: safeContext,
-      gpuLayers: isCpu ? 0 : 0,
+      gpuLayers: isCpu ? 0 : undefined,
       flashAttn: false,
       cacheTypeK: "q4_0",
       cacheTypeV: "q4_0",
       batchSize: 256,
       ubatchSize: 256,
-      enableThinking: false,
     },
   ];
   return profiles;
@@ -4172,9 +4175,21 @@ async function startLlm(settings = {}) {
         return 0;
       })
     : candidates;
+  // When the user picked a GPU backend, never silently fall back to CPU. The
+  // old behavior loaded the model on CPU and still looked "loaded", so the app
+  // showed CPU even though Vulkan was selected.
+  const explicitGpuBackend = ["vulkan", "cuda", "rocm", "hip", "sycl", "metal"].includes(preferredBackend)
+    ? preferredBackend
+    : "";
+  if (explicitGpuBackend && !candidates.some((item) => item.key === explicitGpuBackend)) {
+    throw new Error(`The ${explicitGpuBackend.toUpperCase()} llama.cpp backend is not available on this machine. Pick Auto or CPU in Text Settings.`);
+  }
+  const tryCandidates = explicitGpuBackend
+    ? sortedCandidates.filter((item) => item.key === explicitGpuBackend)
+    : sortedCandidates;
 
   const failures = [];
-  for (const backend of sortedCandidates) {
+  for (const backend of tryCandidates) {
     for (const profile of buildLlmLoadProfiles(settings, backend)) {
       try {
         await startLlmWithBackend({ ...settings, __loadProfile: profile }, backend);
@@ -4236,6 +4251,30 @@ function llamaServerSupportsFlag(binaryPath, flag) {
   return llamaServerHelpCache.get(binaryPath).includes(flag);
 }
 
+function formatLlmBackendMode(backend) {
+  const key = String(backend?.key || "").toLowerCase();
+  if (key === "cuda") return "CUDA GPU";
+  if (key === "rocm" || key === "hip") return "ROCm GPU";
+  if (key === "vulkan") return "Vulkan GPU";
+  if (key === "sycl") return "SYCL GPU";
+  if (key === "metal") return "Metal GPU";
+  if (key === "cpu") return "CPU";
+  return backend?.mode || key || "CPU";
+}
+
+// Ask llama.cpp whether the loaded model's chat template has a native thinking
+// switch (for example Qwen3's enable_thinking).
+async function detectLlmNativeThinking(filename) {
+  try {
+    const props = await requestJson(`http://127.0.0.1:${PORT_LLM}/props`, null, 8000);
+    const template = String(props?.chat_template || "");
+    // Only a template that really reads enable_thinking can turn thinking on
+    // and off. Words like "preserve_thinking" alone do not count.
+    if (template) return /\benable_thinking\b/.test(template);
+  } catch (_) {}
+  return /deepseek|qwen3|gemma-4|gemma4|think|r1|e2b|reasoning/i.test(String(filename || ""));
+}
+
 async function startLlmWithBackend(settings = {}, backend) {
   const filename = path.basename(String(settings.model || ""));
   const modelPath = path.join(LLM_MODELS, filename);
@@ -4284,17 +4323,17 @@ async function startLlmWithBackend(settings = {}, backend) {
     contextSize: contextSize,
     gpuLayers: effectiveGpuLayers,
     requestedGpuLayers,
-    backendMode: backend.mode,
+    backendMode: formatLlmBackendMode(backend),
     backendBinary: path.basename(backend.path),
     loadProfile: loadProfile.name || "requested",
     enableThinking: effectiveEnableThinking,
-    supportsThinking: /deepseek|qwen3|gemma-4|gemma4|think|r1|e2b|reasoning/i.test(filename),
+    supportsThinking: false,
+    nativeThinking: false,
     // New performance settings
     flashAttn: effectiveFlashAttn,
     cacheTypeK: effectiveCacheTypeK,
     cacheTypeV: effectiveCacheTypeV,
     mlock: settings.mlock || llmSettings.mlock || false,
-    mmap: settings.mmap !== false && llmSettings.mmap !== false,
     cachePrompt: settings.cachePrompt !== false && llmSettings.cachePrompt !== false,
     defragThold: Number(settings.defragThold) || llmSettings.defragThold || 0.1,
     batchSize: Math.max(128, Math.min(2048, effectiveBatchSize)),
@@ -4391,32 +4430,37 @@ async function startLlmWithBackend(settings = {}, backend) {
     args.push("--no-warmup");
   }
   
-  // CPU mode: lock memory to prevent OS paging (critical for consistent speed)
+  // CPU mode: lock memory to prevent OS paging (critical for consistent speed).
+  // Mmap is never used for text models: the whole file is read into RAM, which
+  // is faster and more stable on a USB drive.
   const isGpuMode = backend.mode.includes("GPU") || backend.mode.includes("CUDA") ||
                     backend.mode.includes("HIP") || backend.mode.includes("ROCm") ||
                     backend.mode.includes("Vulkan") || backend.mode.includes("Metal") ||
                     backend.mode.includes("SYCL");
   const lockMemory = !isGpuMode && llmSettings.mlock;
+  // Text models never use memory mapping: read the file into RAM instead.
   if (llamaServerSupportsFlag(backend.path, "--load-mode")) {
-    // llama.cpp b11000+ replaced --mmap/--mlock with --load-mode and rejects the old flags.
-    const loadMode = llmSettings.mmap ? (lockMemory ? "mmap+mlock" : "mmap") : (lockMemory ? "mlock" : "none");
-    args.push("--load-mode", loadMode);
+    args.push("--load-mode", lockMemory ? "mlock" : "none");
   } else {
-    if (lockMemory) {
-      args.push("--mlock");                    // ✅ Prevent OS swapping on CPU
-    }
-    // All modes: memory-mapped loading for faster startup
-    if (llmSettings.mmap) {
-      args.push("--mmap");                     // ✅ Faster model loading
-    }
+    if (llamaServerSupportsFlag(backend.path, "--no-mmap")) args.push("--no-mmap");
+    if (lockMemory) args.push("--mlock");
   }
-  
-  // Keep reasoning available at the server level; the DeepThink button turns it
-  // on per request with chat_template_kwargs.enable_thinking. Closing it at load
-  // time made the button do nothing.
-  if (llmSettings.supportsThinking) {
+  // Long thinking must not stop mid-sentence when it fills the context window.
+  if (llamaServerSupportsFlag(backend.path, "--context-shift")) {
+    args.push("--context-shift");
+  }
+
+  // Reasoning stays available for every model. The DeepThink button turns it
+  // on or off for each request, and the budget is unlimited so thinking never
+  // stops early.
+  if (llamaServerSupportsFlag(backend.path, "--reasoning")) {
     args.push("--reasoning", "auto");
-    args.push("--reasoning-format", "deepseek"); // ✅ Extract thoughts into reasoning_content
+    if (llamaServerSupportsFlag(backend.path, "--reasoning-format")) {
+      args.push("--reasoning-format", "deepseek");
+    }
+    if (llamaServerSupportsFlag(backend.path, "--reasoning-budget")) {
+      args.push("--reasoning-budget", "-1");
+    }
   }
   if (mmprojPath) {
     args.push("--mmproj", mmprojPath);
@@ -4493,6 +4537,11 @@ async function startLlmWithBackend(settings = {}, backend) {
   });
 
   await waitForLlmReady(backend.key === "cpu" ? 720 : 360, proc, filename);
+  // Detect whether the model's chat template has a native thinking switch.
+  // When it does not (for example Gemma 2), DeepThink uses a system hint.
+  llmSettings.nativeThinking = await detectLlmNativeThinking(filename);
+  llmSettings.supportsThinking = true;
+  console.log(`  [llm] Ready on ${llmSettings.backendMode} (gpu layers: ${llmSettings.gpuLayers}, context: ${llmSettings.contextSize}, native thinking: ${llmSettings.nativeThinking})`);
 }
 
 async function startBackend(settings = {}) {
@@ -4588,7 +4637,18 @@ async function startBackend(settings = {}) {
       "--cfg-scale",   String(currentSettings.cfgScale),
       "--sampling-method", currentSettings.sampler,
       "--threads",     String(runThreads),
+      // Extra sampler/scheduler options (sd.cpp flags). Empty = model default.
+      "--lora-model-dir", LORA_IMAGE_MODELS,
     ];
+    if (currentSettings.scheduler && currentSettings.scheduler !== "auto") {
+      args.push("--scheduler", String(currentSettings.scheduler));
+    }
+    if (Number(currentSettings.clipSkip) > 1) {
+      args.push("--clip-skip", String(Math.trunc(Number(currentSettings.clipSkip))));
+    }
+    if (Number(currentSettings.guidance) > 0) {
+      args.push("--guidance", String(Number(currentSettings.guidance)));
+    }
     // Multi-file pipelines load the main file as a standalone diffusion model;
     // a single-file checkpoint loads through --model instead.
     if (currentSettings.diffusionModel) {
@@ -4678,7 +4738,6 @@ async function startBackend(settings = {}) {
     if (currentSettings.offloadToCpu) args.push("--offload-to-cpu");
     if (currentSettings.eagerLoad) args.push("--eager-load");
     if (currentSettings.batchedCfg === false) args.push("--batched-cfg", "off");
-    if (currentSettings.mmap) args.push("--mmap");
     if (Number(currentSettings.vaeTileSize) > 0) {
       args.push("--vae-tile-size", String(currentSettings.vaeTileSize));
     }
@@ -5094,7 +5153,7 @@ function startImageBackendDownload(backendId, redirectCount = 0, redirectUrl = "
   const client = url.startsWith("https") ? https : http;
   const request = client.get(url, {
     headers: {
-      "User-Agent": "Uncensored-AI-Studio/1.0 (+https://github.com/techjarves/Uncensored-AI-Studio)",
+      "User-Agent": "Uncensored-AI-Studio/1.0 (+https://github.com/zadvik456/local-ai-studio)",
       "Accept": "application/zip, application/octet-stream, */*",
     },
   }, (response) => {
@@ -5326,7 +5385,7 @@ function startModelDownload(url, overrideFilename = null, targetDir = MODELS, ki
   const client = url.startsWith("https") ? https : http;
   const request = client.get(url, {
     headers: {
-      "User-Agent": "Uncensored-AI-Studio/1.0 (+https://github.com/techjarves/Uncensored-AI-Studio)",
+      "User-Agent": "Uncensored-AI-Studio/1.0 (+https://github.com/zadvik456/local-ai-studio)",
       "Accept": "application/octet-stream, application/x-safetensors, */*",
       "Referer": "https://huggingface.co/",
     },
@@ -5950,6 +6009,8 @@ function streamModelUpload(req, filename, targetDir = MODELS, mode = "image") {
         ? lowerName.endsWith(".bin")
         : mode === "tts"
           ? lowerName.endsWith(".json")
+        : mode === "video"
+          ? /\.(safetensors|gguf|ckpt|bin|pth|pt)$/i.test(lowerName)
         : isModelFile(lowerName);
     if (!safeFilename || !valid) {
       reject(new Error(mode === "text"
@@ -5958,7 +6019,9 @@ function streamModelUpload(req, filename, targetDir = MODELS, mode = "image") {
           ? "Filename must end with .bin"
           : mode === "tts"
             ? "Filename must end with .json"
-            : "Filename must end with .gguf, .safetensors, or .ckpt"));
+            : mode === "video"
+              ? "Filename must end with .safetensors, .gguf, .ckpt, .bin, .pth or .pt"
+              : "Filename must end with .gguf, .safetensors, or .ckpt"));
       return;
     }
 
@@ -6010,9 +6073,15 @@ function streamModelUpload(req, filename, targetDir = MODELS, mode = "image") {
         finished = true;
         replaceFileWithRetry(tempPath, destPath);
         console.log(`  [api] Imported model file: ${safeFilename}`);
-        if (mode === "text" || mode === "speech") {
+        if (mode === "text" || mode === "speech" || mode === "video") {
           const stats = fs.statSync(destPath);
-          resolve({ filename: safeFilename, name: safeFilename, sizeBytes: stats.size, size: formatBytes(stats.size), format: mode === "speech" ? "Whisper GGML" : "GGUF" });
+          resolve({
+            filename: safeFilename,
+            name: safeFilename,
+            sizeBytes: stats.size,
+            size: formatBytes(stats.size),
+            format: mode === "speech" ? "Whisper GGML" : /\.gguf$/i.test(safeFilename) ? "GGUF" : "SafeTensors",
+          });
         } else {
           resolve(getModelInfo(safeFilename));
         }
@@ -6040,6 +6109,8 @@ const server = http.createServer(async (req, res) => {
 
   // Agent / extra TTS endpoints (mounted before the image proxy).
   if (req.url.startsWith("/api/") && await localApi.handle(req, res)) return;
+  // Image/video scraper, scraper settings, web-sample and media proxy.
+  if (req.url.startsWith("/api/") && await scraperApi.handle(req, res)) return;
 
   if ((req.url.startsWith("/v1/") || req.url.startsWith("/sdapi/")) && ["GET", "POST"].includes(req.method)) {
     return proxyImageBackendRequest(req, res);
@@ -6154,7 +6225,11 @@ const server = http.createServer(async (req, res) => {
       error: llmError,
       settings: llmSettings,
       backendInstalled: Boolean(backend),
-      backendMode: backend?.mode || "",
+      // Report the backend that is actually running (for example "Vulkan GPU"),
+      // not the probe label "Auto (Vulkan/CPU)".
+      backendMode: ((llmProc || llmReady) && llmSettings.backendMode)
+        ? llmSettings.backendMode
+        : formatLlmBackendMode(backend),
       backendPath: backend?.path || "",
       selectedBackend: probe.selected,
       availableBackends: probe.available,
@@ -6453,6 +6528,15 @@ function isOomError(msg) {
          lower.includes("failed to create context");
 }
 
+function isContextOverflowError(msg) {
+  if (!msg) return false;
+  const lower = String(msg).toLowerCase();
+  return lower.includes("exceeds the available context") ||
+    lower.includes("exceed the available context") ||
+    (lower.includes("context") && (lower.includes("too long") || lower.includes("overflow") || lower.includes("too many tokens"))) ||
+    (lower.includes("prompt") && lower.includes("too long"));
+}
+
 async function retryLowerContext() {
   const currentCtx = llmSettings.contextSize || 4096;
   const contextLadder = [32768, 24576, 16384, 12288, 8192, 4096, 2048, 1024, 512];
@@ -6472,6 +6556,40 @@ async function retryLowerContext() {
   };
   
   await runExclusiveLlmOperation(() => startLlm(newSettings));
+}
+
+// Chat templates (Gemma, Llama) reject two user turns in a row, and an empty
+// reply leaves exactly that state. Merge same-role turns and drop empty ones so
+// a chat keeps working after an empty answer.
+function normalizeChatRoles(messages) {
+  const joined = [];
+  const mergeContent = (a, b) => {
+    const emptyA = !a || (typeof a === "string" && !a.trim());
+    const emptyB = !b || (typeof b === "string" && !b.trim());
+    if (emptyA) return b;
+    if (emptyB) return a;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      const listA = Array.isArray(a) ? a : [{ type: "text", text: String(a) }];
+      const listB = Array.isArray(b) ? b : [{ type: "text", text: String(b) }];
+      return [...listA, ...listB];
+    }
+    return `${a}\n\n${b}`;
+  };
+  for (const message of messages) {
+    const role = message?.role;
+    const content = message?.content;
+    if (!["system", "user", "assistant"].includes(role)) continue;
+    if (content == null || (typeof content === "string" && !content.trim())) continue;
+    if (role === "system") { joined.push({ ...message }); continue; }
+    const last = [...joined].reverse().find((m) => m.role !== "system");
+    if (last && last.role === role) {
+      last.content = mergeContent(last.content, content);
+      continue;
+    }
+    if (!last && role === "assistant") continue;
+    joined.push({ ...message });
+  }
+  return joined;
 }
 
 function getMessageText(content) {
@@ -6500,6 +6618,215 @@ function getLastUserQuery(messages) {
   return "";
 }
 
+function estimateTextTokenCount(text) {
+  const value = String(text || "");
+  if (!value) return 0;
+  // 3.2 chars per token is a safe average: under-counting tokens is what made
+  // long files and DeepThink prompts overflow the context window.
+  return Math.ceil(value.length / 3.2);
+}
+
+function estimateContentTokens(content) {
+  if (typeof content === "string") return estimateTextTokenCount(content);
+  if (Array.isArray(content)) {
+    return content.reduce((sum, part) => {
+      if (typeof part === "string") return sum + estimateTextTokenCount(part);
+      if (part?.type === "image_url" || part?.image_url) return sum + 320;
+      return sum + estimateTextTokenCount(part?.text ?? part?.content ?? "");
+    }, 0);
+  }
+  if (content && typeof content === "object") return estimateTextTokenCount(content.text ?? content.content ?? "");
+  return 0;
+}
+
+function truncateContentToTokens(content, maxTokens) {
+  const limit = Math.max(0, Math.floor(maxTokens));
+  if (limit <= 0) return "";
+  const maxChars = Math.max(0, Math.floor(limit * 3.2));
+  if (typeof content === "string") {
+    if (content.length <= maxChars) return content;
+    const note = "\n\n[...cut to fit the context window...]\n\n";
+    const room = Math.max(0, maxChars - note.length);
+    if (room <= 0) return content.slice(0, maxChars);
+    // Keep both the start (question, file head) and the end (web context,
+    // trailing question) so the important text is never lost.
+    const head = Math.ceil(room * 0.65);
+    const tail = room - head;
+    return `${content.slice(0, head)}${note}${tail > 0 ? content.slice(-tail) : ""}`;
+  }
+  if (Array.isArray(content)) {
+    let remaining = limit;
+    const out = [];
+    for (const part of content) {
+      const isImage = part?.type === "image_url" || part?.image_url;
+      const text = typeof part === "string" ? part : (part?.text ?? part?.content ?? "");
+      const cost = isImage ? 320 : estimateTextTokenCount(text);
+      if (cost <= remaining) {
+        out.push(part);
+        remaining -= cost;
+        continue;
+      }
+      if (isImage) continue;
+      const cut = truncateContentToTokens(String(text), remaining);
+      if (cut) {
+        out.push(typeof part === "string" ? cut : { ...part, text: cut });
+        remaining = 0;
+      }
+    }
+    return out;
+  }
+  return content;
+}
+
+// Keep only the end of a long text, so a continuation fits the context window.
+function keepTailTokens(text, maxTokens) {
+  const value = String(text || "");
+  const limit = Math.max(0, Math.floor(maxTokens));
+  if (!value || limit <= 0) return "";
+  const maxChars = Math.max(0, Math.floor(limit * 3.2));
+  if (value.length <= maxChars) return value;
+  if (maxChars <= 0) return "";
+  let tail = value.slice(-maxChars);
+  // Start on a word boundary near the cut, not in the middle of a word.
+  const boundary = tail.search(/\s/);
+  if (boundary >= 0 && boundary < Math.min(160, Math.floor(tail.length / 2))) {
+    tail = tail.slice(boundary + 1);
+  }
+  return tail;
+}
+
+// Some models (for example LFM3-VL and other multimodal or hybrid models)
+// cannot shift the context window. When generation reaches the context limit,
+// send the tail of the partial reply back as the last assistant turn with
+// continue_final_message. The model continues where it stopped, so thinking
+// and answers have no practical length limit.
+function buildContinuationMessages(baseMessages, reasoning, content, contextSize) {
+  const ctx = Math.max(512, Number(contextSize) || 4096);
+  const baseCost = baseMessages.reduce((sum, message) => sum + estimateContentTokens(message.content) + 12, 0) + 16;
+  const reserve = Math.max(192, Math.floor(ctx * 0.12));
+  const room = Math.max(64, ctx - reserve - baseCost);
+  const contentText = String(content || "");
+  const reasoningText = String(reasoning || "");
+  const hasContent = Boolean(contentText.trim());
+  const hasReasoning = Boolean(reasoningText.trim());
+  const assistant = { role: "assistant", content: "" };
+  if (hasContent) {
+    const contentRoom = Math.max(32, Math.ceil(room * (hasReasoning ? 0.75 : 1)));
+    assistant.content = keepTailTokens(contentText, contentRoom);
+    if (hasReasoning) assistant.reasoning_content = keepTailTokens(reasoningText, room - contentRoom);
+  } else if (hasReasoning) {
+    assistant.reasoning_content = keepTailTokens(reasoningText, room);
+  }
+  return [...baseMessages, assistant];
+}
+
+// Detect a request that asks for a numbered line-by-line answer.
+function isLineByLineRequest(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t) return false;
+  return (
+    /line\s*by\s*line/i.test(t) ||
+    /\bone\s+per\s+line\b/i.test(t) ||
+    /\bnumber\s+each\s+line\b/i.test(t) ||
+    /\bwith\s+(a\s+)?numbers?\b/i.test(t) ||
+    /\bnumber(ed)?\b[^\n]{0,30}\b(lines?|list|repl(y|ies)|answers?|responses?|output)\b/i.test(t) ||
+    /\b(lines?|list|repl(y|ies)|answers?|responses?|output)\b[^\n]{0,30}\bnumber(ed)?\b/i.test(t) ||
+    /\b\d{1,2}\s*-\s*\d{2,4}\b[^\n]{0,20}\b(lines?|list|repl(y|ies)|answers?|responses?)\b/i.test(t)
+  );
+}
+
+// The number of items a "line by line" request asks for (for example "1-200").
+function requestedLineCount(text) {
+  const t = String(text || "");
+  let m = t.match(/\b1\s*[-–]\s*(\d{1,4})\b/i);
+  if (m) {
+    const n = Number(m[1]);
+    if (n >= 2 && n <= 5000) return n;
+  }
+  m = t.match(/\b(\d{1,4})\s+(?:[a-z']+\s+){0,4}(?:lines?|replys?|replies|answers?|items?|phrases?|entries?|points?|ways?|examples?|reasons?|tips?|ideas?|steps?)\b/i);
+  if (m) {
+    const n = Number(m[1]);
+    if (n >= 2 && n <= 5000) return n;
+  }
+  return 0;
+}
+
+// Count numbered items in a reply. An inline run "1. a 2. b" counts as two.
+function countNumberedItems(text) {
+  const s = String(text || "").replace(/<think>[\s\S]*?<\/think>/g, "");
+  const split = s.replace(/\s+(?=\d{1,4}[\.\)]\s+)/g, "\n");
+  let n = 0;
+  for (const line of split.split(/\r?\n/)) {
+    if (/^\s*\d{1,4}[\.\)]\s+\S/.test(line)) n += 1;
+  }
+  return n;
+}
+
+function buildCountContinuationMessages(baseMessages, content, nextNumber, targetCount, contextSize) {
+  const ctx = Math.max(512, Number(contextSize) || 4096);
+  const room = Math.max(128, Math.floor(ctx * 0.4));
+  const tail = keepTailTokens(String(content || ""), room);
+  const lines = String(content || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const lastLine = lines.length ? lines[lines.length - 1].slice(0, 180) : "";
+  return [
+    ...baseMessages,
+    { role: "assistant", content: tail },
+    {
+      role: "user",
+      content: `Your list stopped at item ${nextNumber - 1}. Continue the numbered list from item ${nextNumber} to item ${targetCount}. ` +
+        "One item per line, each line numbered. Output only the remaining items. Do not repeat earlier items." +
+        (lastLine ? ` The last item was: "${lastLine}"` : ""),
+    },
+  ];
+}
+
+// Keep the request inside the loaded context window without reloading the model.
+// The newest messages win, old turns are dropped, and only the newest message
+// is cut down as a last resort. A reserve is left for the answer and thinking.
+function fitMessagesToContext(messages, contextSize, options = {}) {
+  const ctx = Math.max(512, Number(contextSize) || 4096);
+  const baseReserve = options.thinking ? 0.4 : 0.25;
+  const reserveFraction = options.tight ? Math.max(0.55, baseReserve) : baseReserve;
+  const reserveTokens = Math.max(256, Math.floor(ctx * reserveFraction));
+  const totalBudget = Math.max(128, ctx - reserveTokens);
+  const systemMessages = messages.filter((message) => message?.role === "system");
+  const turns = messages.filter((message) => message?.role === "user" || message?.role === "assistant");
+  const fittedSystem = [];
+  const systemBudget = Math.max(128, Math.floor(totalBudget * 0.45));
+  let systemUsed = 0;
+  for (const message of systemMessages) {
+    const cost = estimateContentTokens(message.content) + 8;
+    if (systemUsed + cost <= systemBudget) {
+      fittedSystem.push({ ...message });
+      systemUsed += cost;
+      continue;
+    }
+    const remaining = Math.max(0, systemBudget - systemUsed - 8);
+    const cut = truncateContentToTokens(message.content, remaining);
+    if (cut && getMessageText(cut).trim()) {
+      fittedSystem.push({ ...message, content: cut });
+      systemUsed += estimateContentTokens(cut) + 8;
+    }
+  }
+  let remaining = Math.max(64, totalBudget - systemUsed);
+  const kept = [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const message = turns[i];
+    const cost = estimateContentTokens(message.content) + 8;
+    if (cost <= remaining) {
+      kept.unshift({ ...message });
+      remaining -= cost;
+      continue;
+    }
+    if (kept.length === 0) {
+      const cut = truncateContentToTokens(message.content, Math.max(16, remaining - 8));
+      if (cut && getMessageText(cut).trim()) kept.unshift({ ...message, content: cut });
+    }
+    break;
+  }
+  return [...fittedSystem, ...kept];
+}
+
 // Asks the loaded model whether the latest message needs a web search and, if so, for a
 // standalone query that resolves references to earlier turns ("what about its price?").
 // Returns "" when the model decides no search is needed, or null if planning failed.
@@ -6526,6 +6853,8 @@ async function planWebSearchQuery(messages) {
       max_tokens: 48,
       stream: false,
       chat_template_kwargs: { enable_thinking: false },
+      reasoning_budget_tokens: 0,
+      reasoning_effort: "none",
     }, 30000);
     const raw = String(result?.choices?.[0]?.message?.content || "")
       .replace(/<think>[\s\S]*?<\/think>/g, "")
@@ -6546,10 +6875,20 @@ async function augmentMessagesWithWebSearch(messages, body) {
   }
   let query = String(body.webQuery || body.query || "").trim();
   if (!query) {
+    // The user turned Web on, so a search must happen. A small planner model
+    // often answers NONE and used to swallow the search; it may only refine
+    // the query, never cancel it.
     const planned = llmReady ? await planWebSearchQuery(messages) : null;
-    if (planned === "") return { messages, webSources: [], webContext: "", webSkipped: true };
-    query = String(planned || getLastUserQuery(messages) || "").trim();
+    if (planned && planned.trim()) {
+      query = planned.trim();
+    } else {
+      // With a file attached the last message can be huge: search the first
+      // line of it, not the whole file.
+      query = String(getLastUserQuery(messages) || "")
+        .split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
+    }
   }
+  query = query.slice(0, 300);
   if (!query) return { messages, webSources: [], webContext: "" };
   console.log(`  [web-search] Query: ${query}`);
 
@@ -6593,17 +6932,173 @@ async function augmentMessagesWithWebSearch(messages, body) {
 }
 
 async function doLlmChat(req, res, body, retryCount = 0) {
+  const isStream = body.stream === true;
+
+  const ensureSse = () => {
+    if (!isStream || res.headersSent) return;
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+      "X-Content-Type-Options": "nosniff",
+    });
+    const socket = res.socket || res.connection;
+    socket?.setNoDelay?.(true);
+    res.flushHeaders?.();
+  };
+
+  const sendEvent = (event, data) => {
+    if (!isStream || res.writableEnded) return;
+    ensureSse();
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const sendError = (message) => {
+    if (isStream) {
+      ensureSse();
+      if (!res.writableEnded) {
+        sendEvent("error", { error: message });
+        res.end();
+      }
+      return;
+    }
+    json(res, 500, { ok: false, error: message });
+  };
+
+  const handleUpstreamFailure = async (message, statusCode = 500) => {
+    if (/System role not supported/i.test(message) && body.__foldSystem !== true) {
+      return doLlmChat(req, res, { ...body, __foldSystem: true }, retryCount);
+    }
+    if (isContextOverflowError(message) && body.__tightFit !== true) {
+      console.warn("  [llm] Prompt did not fit the context, retrying with a tighter fit.");
+      sendEvent("status", { stage: "thinking", message: "Fitting the chat into the context window…" });
+      return doLlmChat(req, res, { ...body, __tightFit: true }, retryCount + 1);
+    }
+    if (isOomError(message) && retryCount === 0) {
+      try {
+        sendEvent("status", { stage: "thinking", message: "Reloading with a smaller context…" });
+        await retryLowerContext();
+        return doLlmChat(req, res, body, retryCount + 1);
+      } catch (retryErr) {
+        console.error("Failed OOM recovery retry:", retryErr);
+      }
+    }
+    if (isStream) {
+      sendError(message);
+      return;
+    }
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    throw error;
+  };
+
   try {
-    const isStream = body.stream === true;
     const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+    const thinkRequested = body.enableThinking === true;
+    const webRequested = body.useWeb === true || body.use_web === true;
+    const lastUserText = (() => {
+      for (let i = rawMessages.length - 1; i >= 0; i -= 1) {
+        if (rawMessages[i]?.role === "user") return getMessageText(rawMessages[i].content);
+      }
+      return "";
+    })();
+    const lineByLine = body.lineByLine === true || isLineByLineRequest(lastUserText);
+    const targetItemCount = lineByLine ? requestedLineCount(lastUserText) : 0;
+
+    // Send the stream headers and the first stage right away so the UI can
+    // show the thinking animation while web search runs.
+    ensureSse();
+    if (webRequested) sendEvent("status", { stage: "searching", message: "Searching the web…" });
+
     const webAugmentation = await augmentMessagesWithWebSearch(rawMessages, body);
-    const requestData = JSON.stringify({
+    if (webAugmentation.webSources.length) {
+      sendEvent("web_sources", { sources: webAugmentation.webSources });
+    }
+    sendEvent("status", {
+      stage: thinkRequested ? "thinking" : "generating",
+      message: thinkRequested ? "Thinking…" : "Answering…",
+    });
+
+    const nativeThinking = llmSettings.nativeThinking === true;
+    let chatMessages = webAugmentation.messages.map((message) => ({ ...message }));
+
+    // DeepThink prompt fallback for models without a native thinking switch.
+    // The hint goes into the system turn, never into the user's question.
+    if (!nativeThinking) {
+      const hint = thinkRequested
+        ? "Think through the problem privately inside <think>...</think> tags. Then write only the final answer after </think>. Never repeat these instructions, and never show the reasoning in the final answer."
+        : "Answer directly. Do not use <think> tags and do not show step-by-step reasoning.";
+      const systemIndex = chatMessages.findIndex((message) => message.role === "system");
+      if (systemIndex >= 0) {
+        const current = getMessageText(chatMessages[systemIndex].content).trim();
+        chatMessages[systemIndex] = {
+          ...chatMessages[systemIndex],
+          content: current ? `${current}\n\n${hint}` : hint,
+        };
+      } else {
+        chatMessages.unshift({ role: "system", content: hint });
+      }
+    }
+
+    // Line-by-line requests get one item per line with a number. Put the rule
+    // in the system turn so the model formats the whole answer this way, and
+    // continuation rounds keep the numbering.
+    if (lineByLine) {
+      const lineRule = "The user wants a numbered line-by-line answer. Output ONLY the list. Put exactly one item on each line, numbered in order from 1, like:\n1. first item\n2. second item\n3. third item\nWrite no introduction and no closing text. Never put two numbered items on the same line. If you stop and continue, continue from the next number.";
+      const systemIndex = chatMessages.findIndex((message) => message.role === "system");
+      if (systemIndex >= 0) {
+        const current = getMessageText(chatMessages[systemIndex].content).trim();
+        chatMessages[systemIndex] = {
+          ...chatMessages[systemIndex],
+          content: current ? `${current}\n\n${lineRule}` : lineRule,
+        };
+      } else {
+        chatMessages.unshift({ role: "system", content: lineRule });
+      }
+    }
+
+    // A template that rejects the system role gets one retry with those turns
+    // folded into the first user message, so the chat still answers.
+    if (body.__foldSystem === true) {
+      const systemText = chatMessages.filter((m) => m.role === "system").map((m) => getMessageText(m.content)).join("\n\n").trim();
+      chatMessages = chatMessages.filter((m) => m.role !== "system");
+      const firstUser = chatMessages.findIndex((m) => m.role === "user");
+      if (systemText && firstUser >= 0) {
+        chatMessages[firstUser] = {
+          ...chatMessages[firstUser],
+          content: `${systemText}\n\n${getMessageText(chatMessages[firstUser].content)}`,
+        };
+      }
+    }
+
+    // Fit the prompt to the loaded context window. No reload is needed: old turns
+    // are dropped and a huge file or web page is cut so the answer still fits.
+    const contextSize = Number(llmSettings.contextSize) || 4096;
+    chatMessages = fitMessagesToContext(chatMessages, contextSize, {
+      thinking: thinkRequested,
+      tight: body.__tightFit === true,
+    });
+
+    // Keep the whole prompt inside the loaded context window. Do not reload the
+    // model: old turns are dropped and long text is cut so the answer fits.
+    const promptTokens = chatMessages.reduce((sum, message) => sum + estimateContentTokens(message.content) + 12, 0);
+    const freeRoom = Math.max(256, contextSize - promptTokens - Math.max(64, Math.ceil(contextSize * 0.04)));
+    const rawMaxTokens = Number(body.max_tokens ?? body.maxTokens);
+    // -1 (or DeepThink, or line-by-line) means no token limit: thinking and the
+    // answer run until the model is done. Automatic continuation keeps them
+    // going when the context window fills.
+    const hasTokenCap = Number.isFinite(rawMaxTokens) && rawMaxTokens > 0;
+    const maxTokens = (thinkRequested || lineByLine || !hasTokenCap || rawMaxTokens === -1)
+      ? -1
+      : Math.min(Math.round(rawMaxTokens), freeRoom);
+
+    const requestPayload = {
       model: llmSettings.model || "local-model",
-      messages: webAugmentation.messages,
+      messages: normalizeChatRoles(chatMessages),
       temperature: Number.isFinite(Number(body.temperature)) ? Number(body.temperature) : 0.7,
-      max_tokens: Math.max(1, Math.min(4096, Number(body.max_tokens) || Number(body.maxTokens) || 1024)),
+      max_tokens: maxTokens,
       stream: isStream,
-      // New sampling parameters
       top_p: Number.isFinite(Number(body.top_p)) ? Number(body.top_p) : 0.95,
       top_k: Number.isFinite(Number(body.top_k)) ? Number(body.top_k) : 40,
       min_p: Number.isFinite(Number(body.min_p)) ? Number(body.min_p) : 0.05,
@@ -6612,111 +7107,232 @@ async function doLlmChat(req, res, body, retryCount = 0) {
       presence_penalty: Number.isFinite(Number(body.presence_penalty)) ? Number(body.presence_penalty) : 0.0,
       seed: Number.isInteger(Number(body.seed)) ? Number(body.seed) : undefined,
       stop: Array.isArray(body.stop) ? body.stop : (body.stop ? [body.stop] : undefined),
-      // DeepThink: ask the chat template to emit reasoning tokens. The panel
-      // shows them in the Thinking block and never replays them to the model.
-      chat_template_kwargs: { enable_thinking: body.enableThinking === true },
-    });
+      // DeepThink switches the model's own thinking template on or off.
+      ...(nativeThinking ? { chat_template_kwargs: { enable_thinking: thinkRequested } } : {}),
+      // Per-request reasoning control for this llama.cpp server:
+      // reasoning_budget_tokens -1 = no limit while thinking, 0 = end at once;
+      // reasoning_effort "none" disables thinking for templates without a switch.
+      ...(thinkRequested
+        ? { reasoning_budget_tokens: -1 }
+        : { reasoning_budget_tokens: 0, reasoning_effort: "none" }),
+    };
+    // Automatic continuation: when the context fills, the model stops with
+    // finish_reason "length". Ask it to continue from where it stopped. This
+    // keeps long thinking and long answers alive on every model, including
+    // models whose context cannot shift.
+    const maxRounds = (maxTokens === -1 || thinkRequested || lineByLine) ? 40 : 1;
 
     if (isStream) {
-      const clientReq = http.request({
-        hostname: "127.0.0.1",
-        port: PORT_LLM,
-        path: "/v1/chat/completions",
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(requestData),
-        },
-        agent: llmHttpAgent,  // ✅ HTTP keep-alive: eliminates TCP handshake per turn
-      }, (clientRes) => {
-        if (clientRes.statusCode < 200 || clientRes.statusCode >= 300) {
-          let errorBody = "";
-          clientRes.setEncoding("utf8");
-          clientRes.on("data", (chunk) => { errorBody += chunk; });
-          clientRes.on("end", async () => {
-            let message = `Text backend returned HTTP ${clientRes.statusCode}`;
-            try {
-              message = JSON.parse(errorBody || "{}").error?.message || message;
-            } catch (_) {}
-            
-            if (isOomError(message) && retryCount === 0) {
-              try {
-                await retryLowerContext();
-                return doLlmChat(req, res, body, retryCount + 1);
-              } catch (retryErr) {
-                console.error("Failed OOM recovery retry:", retryErr);
-              }
-            }
-            json(res, clientRes.statusCode || 500, { ok: false, error: message });
-          });
-          return;
-        }
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
-          "Connection": "keep-alive",
-          "X-Accel-Buffering": "no",
-          "X-Content-Type-Options": "nosniff",
-        });
-        const socket = res.socket || res.connection;
-        socket?.setNoDelay?.(true);
-        res.flushHeaders?.();
-        if (webAugmentation.webSources.length) {
-          res.write(`event: web_sources\ndata: ${JSON.stringify({ sources: webAugmentation.webSources })}\n\n`);
-        }
-        clientRes.on("data", (chunk) => res.write(chunk));
-        clientRes.on("end", () => res.end());
-        clientRes.on("error", (err) => res.destroy(err));
-      });
-
-      clientReq.on("error", async (err) => {
-        console.error("LLM stream request error:", err);
-        if (isOomError(err.message) && retryCount === 0) {
-          try {
-            await retryLowerContext();
-            return doLlmChat(req, res, body, retryCount + 1);
-          } catch (retryErr) {
-            console.error("Failed OOM recovery retry:", retryErr);
-          }
-        }
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: err.message }));
-        } else {
-          res.end();
-        }
-      });
-
-      clientReq.write(requestData);
-      clientReq.end();
+      const baseMessages = requestPayload.messages;
+      let clientClosed = false;
+      let activeReq = null;
       res.on("close", () => {
-        if (!res.writableEnded && !clientReq.destroyed) clientReq.destroy();
-      });
-      return;
-    } else {
-      try {
-        const result = await requestJson(`http://127.0.0.1:${PORT_LLM}/v1/chat/completions`, JSON.parse(requestData), 300000);
-        if (webAugmentation.webSources.length) {
-          result.web_sources = webAugmentation.webSources;
+        if (!res.writableEnded) {
+          clientClosed = true;
+          try { activeReq?.destroy(); } catch (_) {}
         }
-        return json(res, 200, result);
-      } catch (err) {
-        if (isOomError(err.message) && retryCount === 0) {
+      });
+
+      const streamOnce = (payload) => new Promise((resolve) => {
+        const data = JSON.stringify(payload);
+        let settled = false;
+        let reasoning = "";
+        let content = "";
+        let finishReason = null;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          activeReq = null;
+          resolve({ reasoning, content, finishReason, ...value });
+        };
+        const req = http.request({
+          hostname: "127.0.0.1",
+          port: PORT_LLM,
+          path: "/v1/chat/completions",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(data),
+          },
+          agent: llmHttpAgent,
+        }, (upRes) => {
+          if (upRes.statusCode < 200 || upRes.statusCode >= 300) {
+            let errorBody = "";
+            upRes.setEncoding("utf8");
+            upRes.on("data", (chunk) => { errorBody += chunk; });
+            upRes.on("end", () => {
+              let message = `Text backend returned HTTP ${upRes.statusCode}`;
+              try {
+                message = JSON.parse(errorBody || "{}").error?.message || message;
+              } catch (_) {}
+              finish({ error: message, statusCode: upRes.statusCode || 500 });
+            });
+            return;
+          }
+          let buffer = "";
+          const handleLine = (line) => {
+            if (!line.startsWith("data:")) {
+              if (!clientClosed && !res.writableEnded) res.write(`${line}\n`);
+              return;
+            }
+            const raw = line.slice(5).trim();
+            if (raw === "[DONE]") return;
+            try {
+              const parsed = JSON.parse(raw);
+              const choice = parsed?.choices?.[0];
+              if (choice) {
+                const delta = choice.delta || {};
+                if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content;
+                else if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
+                if (typeof delta.content === "string") content += delta.content;
+                if (choice.finish_reason) finishReason = choice.finish_reason;
+              }
+            } catch (_) {}
+            if (!clientClosed && !res.writableEnded) res.write(`${line}\n`);
+          };
+          upRes.setEncoding("utf8");
+          upRes.on("data", (chunk) => {
+            buffer += chunk;
+            const parts = buffer.split(/\r?\n/);
+            buffer = parts.pop() || "";
+            for (const line of parts) handleLine(line);
+          });
+          upRes.on("end", () => {
+            if (buffer) handleLine(buffer);
+            finish({});
+          });
+          upRes.on("error", (err) => finish({ error: err?.message || String(err) }));
+        });
+        req.on("error", (err) => {
+          if (clientClosed) return finish({ aborted: true });
+          finish({ error: err?.message || String(err) });
+        });
+        activeReq = req;
+        req.write(data);
+        req.end();
+      });
+
+      let allReasoning = "";
+      let allContent = "";
+      let lastError = null;
+      let payload = requestPayload;
+      let lastItemCount = 0;
+      for (let round = 0; round < maxRounds; round += 1) {
+        const result = await streamOnce(payload);
+        if (clientClosed) return;
+        allReasoning += result.reasoning || "";
+        allContent += result.content || "";
+        if (result.error) {
+          lastError = result;
+          break;
+        }
+        const finishReason = result.finishReason;
+        // Some models end after thinking only, even when DeepThink was off.
+        // Always continue until a real answer exists.
+        const thoughtOnly = !allContent.trim() && Boolean(allReasoning.trim());
+        const itemsNow = lineByLine ? countNumberedItems(allContent) : 0;
+        // The user asked for N items and the model stopped early. Ask it to
+        // continue from the next number until the list is complete.
+        const needMoreItems = lineByLine && targetItemCount > 1 && itemsNow > 0 && itemsNow < targetItemCount;
+        if (finishReason !== "length" && !thoughtOnly && !needMoreItems) break;
+        if (!allReasoning.trim() && !allContent.trim()) break;
+        if (round === maxRounds - 1) break;
+        if (needMoreItems && itemsNow <= lastItemCount) break;
+        lastItemCount = itemsNow;
+        if (needMoreItems) {
+          console.log(`  [llm] List has ${itemsNow}/${targetItemCount} items; continuing from item ${itemsNow + 1}.`);
+          payload = {
+            ...requestPayload,
+            messages: buildCountContinuationMessages(baseMessages, allContent, itemsNow + 1, targetItemCount, contextSize),
+            stream: true,
+          };
+          continue;
+        }
+        console.log(`  [llm] Context full; continuing ${allContent.trim() ? "the answer" : "thinking"} (round ${round + 2}).`);
+        payload = {
+          ...requestPayload,
+          messages: buildContinuationMessages(baseMessages, allReasoning, allContent, contextSize),
+          stream: true,
+          continue_final_message: true,
+          add_generation_prompt: false,
+        };
+      }
+      if (lastError) {
+        if (!res.writableEnded) {
           try {
-            await retryLowerContext();
-            return doLlmChat(req, res, body, retryCount + 1);
+            await handleUpstreamFailure(lastError.error, lastError.statusCode || 500);
           } catch (retryErr) {
-            console.error("Failed OOM recovery retry:", retryErr);
+            sendError(retryErr?.message || String(retryErr));
           }
         }
-        throw err;
+        return;
       }
+      if (!res.writableEnded) {
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+      return;
+    }
+
+    try {
+      let payload = requestPayload;
+      let allReasoning = "";
+      let allContent = "";
+      let result = null;
+      let lastItemCount = 0;
+      for (let round = 0; round < maxRounds; round += 1) {
+        result = await requestJson("http://127.0.0.1:" + PORT_LLM + "/v1/chat/completions", payload, 1800000);
+        const message = result?.choices?.[0]?.message || {};
+        allReasoning += String(message.reasoning_content || message.reasoning || "");
+        allContent += String(message.content || "");
+        const finishReason = result?.choices?.[0]?.finish_reason;
+        const thoughtOnly = !allContent.trim() && Boolean(allReasoning.trim());
+        const itemsNow = lineByLine ? countNumberedItems(allContent) : 0;
+        const needMoreItems = lineByLine && targetItemCount > 1 && itemsNow > 0 && itemsNow < targetItemCount;
+        if (finishReason !== "length" && !thoughtOnly && !needMoreItems) break;
+        if (!allReasoning.trim() && !allContent.trim()) break;
+        if (round === maxRounds - 1) break;
+        if (needMoreItems && itemsNow <= lastItemCount) break;
+        lastItemCount = itemsNow;
+        if (needMoreItems) {
+          payload = {
+            ...requestPayload,
+            messages: buildCountContinuationMessages(requestPayload.messages, allContent, itemsNow + 1, targetItemCount, contextSize),
+            stream: false,
+          };
+          continue;
+        }
+        payload = {
+          ...requestPayload,
+          messages: buildContinuationMessages(requestPayload.messages, allReasoning, allContent, contextSize),
+          stream: false,
+          continue_final_message: true,
+          add_generation_prompt: false,
+        };
+      }
+      if (result?.choices?.[0]?.message) {
+        result.choices[0].message.content = allContent;
+        if (allReasoning) result.choices[0].message.reasoning_content = allReasoning;
+      }
+      if (webAugmentation.webSources.length) {
+        result.web_sources = webAugmentation.webSources;
+      }
+      return json(res, 200, result);
+    } catch (err) {
+      return await handleUpstreamFailure(err?.message || String(err));
     }
   } catch (err) {
     // requestJson rejects with the parsed JSON body for HTTP errors, which has
     // no message; show its text instead of "[object Object]".
     const message = err?.message
       || (err && typeof err === "object" ? JSON.stringify(err).slice(0, 600) : String(err));
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        sendEvent("error", { error: message });
+        res.end();
+      }
+      return;
+    }
     return json(res, 500, { ok: false, error: message });
   }
 }
@@ -6904,6 +7520,31 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
   }
 }
 
+  if (req.url === "/api/image-settings" && req.method === "GET") {
+    let settings = {};
+    try { settings = JSON.parse(fs.readFileSync(IMAGE_SETTINGS_PATH, "utf8") || "{}"); } catch (_) {}
+    return json(res, 200, { ok: true, settings });
+  }
+
+  if (req.url === "/api/image-settings" && req.method === "POST") {
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    let existing = {};
+    try { existing = JSON.parse(fs.readFileSync(IMAGE_SETTINGS_PATH, "utf8") || "{}"); } catch (_) {}
+    const next = { ...existing };
+    if (Number(body.width) > 0) next.width = parseInt(body.width, 10);
+    if (Number(body.height) > 0) next.height = parseInt(body.height, 10);
+    if (typeof body.vaeTiling === "boolean") next.vaeTiling = body.vaeTiling;
+    if (typeof body.vaeOnCpu === "boolean") next.vaeOnCpu = body.vaeOnCpu;
+    try {
+      fs.mkdirSync(LLM_CONFIG_DIR, { recursive: true });
+      fs.writeFileSync(IMAGE_SETTINGS_PATH, JSON.stringify(next, null, 2));
+    } catch (err) {
+      return json(res, 500, { ok: false, error: err.message || String(err) });
+    }
+    return json(res, 200, { ok: true, settings: next });
+  }
+
   if (req.url === "/api/web-search/config" && req.method === "GET") {
     return json(res, 200, {
       ok: true,
@@ -6979,6 +7620,75 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     } catch (_) { return json(res, 200, { models: [], scanned: [] }); }
   }
 
+  // GET /api/loras — LoRA files the user can attach to a prompt. They are read
+  // from app/lora-image-models (the LoRA folder), plus the older app/models/lora
+  // folder so files put there before the move still show up.
+  if (req.url === "/api/loras" && req.method === "GET") {
+    const loras = [];
+    const seen = new Set();
+    const root = LORA_IMAGE_MODELS;
+    try { fs.mkdirSync(root, { recursive: true }); } catch (_) {}
+    const addLora = (dir, name) => {
+      const base = path.basename(name);
+      if (seen.has(base)) return;
+      seen.add(base);
+      const full = path.join(dir, base);
+      const size = (() => { try { return fs.statSync(full).size; } catch (_) { return 0; } })();
+      loras.push({
+        name: base,
+        path: full,
+        size,
+        sizeLabel: formatBytes(size),
+        folder: path.relative(root, dir) || ".",
+        isLora: true,
+      });
+    };
+    const walk = (dir, depth) => {
+      if (depth > 3) return;
+      let entries = [];
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) { walk(full, depth + 1); continue; }
+        if (!/\.(safetensors|ckpt|pt|pth|bin|gguf)$/i.test(entry.name)) continue;
+        addLora(dir, entry.name);
+      }
+    };
+    walk(root, 0);
+    walk(path.join(MODELS, "lora"), 0);
+    loras.sort((a, b) => a.name.localeCompare(b.name));
+    return json(res, 200, { ok: true, loras, dir: root });
+  }
+
+  // GET /api/downloads — every active or finished download the UI can show in
+  // the Downloads popup: image/LLM/speech models and voice (TTS/GGUF) models.
+  if (req.url === "/api/downloads" && req.method === "GET") {
+    const list = [];
+    if (downloadState && downloadState.active) {
+      list.push({
+        id: downloadState.filename || "model",
+        filename: downloadState.filename || "Downloading…",
+        kind: "model",
+        status: "downloading",
+        progress: Number(downloadState.progress) || 0,
+        speed: downloadState.speed || "",
+        speedBytes: 0,
+        eta: Number(downloadState.eta) || 0,
+        totalBytes: Number(downloadState.totalBytes) || 0,
+        downloadedBytes: Number(downloadState.downloadedBytes) || 0,
+        error: downloadState.error || "",
+      });
+    }
+    try {
+      const ttsEngine = require("./services/tts-engine");
+      for (const entry of ttsEngine.downloadList()) list.push(entry);
+    } catch (err) {
+      console.warn("  [api] Could not list voice downloads:", err.message || err);
+    }
+    return json(res, 200, { ok: true, downloads: list });
+  }
+
   if (req.url === "/api/openvino-models" && req.method === "GET") {
     const npuInfo = getOpenVinoNpuInfo();
     return json(res, 200, {
@@ -7000,6 +7710,15 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (body.steps)    newSettings.steps    = parseInt(body.steps);
     if (body.cfgScale) newSettings.cfgScale = parseFloat(body.cfgScale);
     if (body.sampler)  newSettings.sampler  = body.sampler;
+    if (body.scheduler !== undefined) newSettings.scheduler = body.scheduler || "auto";
+    if (body.clipSkip !== undefined || body.clip_skip !== undefined) {
+      const skip = parseInt(body.clipSkip ?? body.clip_skip, 10);
+      newSettings.clipSkip = Number.isFinite(skip) && skip > 0 ? skip : 1;
+    }
+    if (body.guidance !== undefined) {
+      const guidance = parseFloat(body.guidance);
+      newSettings.guidance = Number.isFinite(guidance) && guidance > 0 ? guidance : null;
+    }
     if (body.threads)  newSettings.threads  = parseInt(body.threads);
     if (body.width)    newSettings.width    = parseInt(body.width);
     if (body.height)   newSettings.height   = parseInt(body.height);
@@ -7032,7 +7751,6 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
       ["offload_to_cpu", "offloadToCpu"],
       ["eager_load", "eagerLoad"],
       ["batched_cfg", "batchedCfg"],
-      ["mmap", "mmap"],
     ];
     for (const [bodyKey, settingKey] of FLAG_FIELDS) {
       if (typeof body[bodyKey] === "boolean") newSettings[settingKey] = body[bodyKey];
@@ -7786,6 +8504,17 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
 });
 
 server.timeout = 0; // Disable socket timeout for large model uploads/downloads
+
+// A busy port must not kill the app with a raw stack trace: say what to do.
+server.on("error", (err) => {
+  if (err && err.code === "EADDRINUSE") {
+    console.error(`\n  [server] Port ${PORT_FRONTEND} is already in use.`);
+    console.error("  [server] Close the other copy, or start with PORT=1420 (or another free port).\n");
+    process.exit(1);
+  }
+  console.error("  [server] Failed:", err?.message || err);
+  process.exit(1);
+});
 
 // Listens on every interface by default, so the UI answers on localhost and on
 // each network IP. Set UAIS_HOST=127.0.0.1 to keep it local-only.

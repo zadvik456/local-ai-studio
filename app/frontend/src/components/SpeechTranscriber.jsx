@@ -206,6 +206,13 @@ export default function SpeechTranscriber({
     return () => clearInterval(interval);
   }, [refresh, showAlert]);
 
+  /* Reload the model list at once after an import, download or delete. */
+  useEffect(() => {
+    const onModelsChanged = () => { refresh().catch(() => {}); };
+    window.addEventListener("localai-models-changed", onModelsChanged);
+    return () => window.removeEventListener("localai-models-changed", onModelsChanged);
+  }, [refresh]);
+
   useEffect(() => {
     if (!selectedTranscript) return;
     setResult(selectedTranscript);

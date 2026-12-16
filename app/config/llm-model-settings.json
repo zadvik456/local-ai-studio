@@ -2,19 +2,19 @@
   "models": {
     "gemma-2-2b-it-abliterated-Q4_K_M.gguf": {
       "preferredBackend": "vulkan",
-      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendMode": "Vulkan GPU",
       "lastBackendBinary": "llama-server",
       "lastSettings": {
         "threads": 16,
-        "contextSize": 2048,
-        "gpuLayers": 0,
-        "cacheTypeK": "q8_0",
-        "cacheTypeV": "q8_0",
+        "contextSize": 13824,
+        "gpuLayers": -1,
+        "cacheTypeK": "q4_0",
+        "cacheTypeV": "q4_0",
         "batchSize": 512,
         "ubatchSize": 512,
         "flashAttn": true
       },
-      "updatedAt": "2026-12-13T05:58:10.310Z"
+      "updatedAt": "2026-12-16T11:21:30.126Z"
     },
     "gemma-4-12B-it-uncensored-opus4.7-cot-Q2_K.gguf": {
       "preferredBackend": "vulkan",
@@ -71,22 +71,22 @@
       "lastSettings": {
         "threads": 16,
         "contextSize": 4096,
-        "gpuLayers": 50,
+        "gpuLayers": 0,
         "cacheTypeK": "q4_0",
         "cacheTypeV": "q4_0",
         "batchSize": 256,
         "ubatchSize": 256,
         "flashAttn": false
       },
-      "updatedAt": "2026-08-14T07:58:56.160Z"
+      "updatedAt": "2026-12-15T07:59:24.704Z"
     },
     "Bonsai-27B-Q1_0.gguf": {
       "preferredBackend": "vulkan",
-      "lastBackendMode": "VULKAN GPU",
+      "lastBackendMode": "Vulkan GPU",
       "lastBackendBinary": "llama-server",
       "lastSettings": {
         "threads": 16,
-        "contextSize": 4096,
+        "contextSize": 8192,
         "gpuLayers": -1,
         "cacheTypeK": "q4_0",
         "cacheTypeV": "q4_0",
@@ -94,14 +94,14 @@
         "ubatchSize": 512,
         "flashAttn": true
       },
-      "updatedAt": "2026-11-29T17:21:12.898Z"
+      "updatedAt": "2026-12-16T11:25:50.374Z"
     },
     "LFM3-VL-2B-Q6_K.gguf": {
       "preferredBackend": "vulkan",
-      "lastBackendMode": "Auto (Vulkan/CPU)",
+      "lastBackendMode": "Vulkan GPU",
       "lastBackendBinary": "llama-server",
       "lastSettings": {
-        "threads": 16,
+        "threads": 8,
         "contextSize": 8192,
         "gpuLayers": -1,
         "cacheTypeK": "q8_0",
@@ -110,7 +110,7 @@
         "ubatchSize": 512,
         "flashAttn": true
       },
-      "updatedAt": "2026-12-13T05:22:38.813Z"
+      "updatedAt": "2026-12-16T11:03:21.902Z"
     },
     "gemma-4-12b-it-uncensored-Q2_K.gguf": {
       "preferredBackend": "vulkan",

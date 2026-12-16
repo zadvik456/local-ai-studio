@@ -13,6 +13,7 @@ const APP = path.join(ROOT, "app");
 const DIRS = {
   dist: path.join(APP, "dist"),
   models: path.join(APP, "models"),
+  loraImageModels: path.join(APP, "lora-image-models"),
   llmModels: path.join(APP, "llm-models"),
   mmprojModels: path.join(APP, "mmproj-models"),
   speechModels: path.join(APP, "speech-models"),

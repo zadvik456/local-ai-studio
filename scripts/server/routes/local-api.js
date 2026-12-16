@@ -15,6 +15,7 @@ const { pipeline } = require("stream");
 const { DIRS, exists, sendJson, fail, formatBytes, hasGgufMagic } = require("../services/env");
 const tts = require("../services/tts-engine");
 const audioConvert = require("../services/audio-convert");
+const { inspectGguf } = require("../services/gguf-compat");
 
 const ROUTES = [];
 
@@ -119,8 +120,9 @@ route("GET", "/api/tts/catalog", async (req, res, url) => {
 });
 
 // Model Manager download: accepts a direct https:// .gguf URL or a catalog id /
-// filename, and streams the file into app/tts-models. The response arrives only
-// when the file is complete; the panel polls /api/download-progress meanwhile.
+// filename, and streams the file into app/tts-models. The download starts in the
+// background and this answers at once, so the panel's progress bar works; it
+// polls /api/download-progress meanwhile.
 route("POST", "/api/tts/download-model", async (req) => {
   const body = await readJson(req);
   const raw = String(body.model || body.modelId || body.model_id || body.url || body.filename || "").trim();
@@ -129,13 +131,19 @@ route("POST", "/api/tts/download-model", async (req) => {
   let url = /^https?:\/\//i.test(raw) ? raw : "";
   let filename = body.filename ? path.basename(String(body.filename)) : "";
   if (!url) {
-    const catalog = tts.catalogModels();
-    const entry = catalog.find((m) => m.id === raw || m.filename === raw || m.repoPath === raw);
+    const findEntry = () => tts.catalogModels().find((m) => m.id === raw || m.filename === raw || m.repoPath === raw);
+    let entry = findEntry();
+    if (!entry) {
+      // The Hugging Face file list is cached; refresh it once before giving up,
+      // so a model id from a fresh catalog page still downloads.
+      try { await tts.fetchRepoCatalog(true); } catch (_) {}
+      entry = findEntry();
+    }
     if (!entry) throw httpError(404, `Unknown TTS model: ${raw}`);
     url = entry.url;
     filename = filename || entry.filename;
   }
-  return ensure(await tts.downloadModel(url, filename));
+  return ensure(tts.startModelDownload(url, filename));
 });
 
 // Streaming import: the panel uploads a local .gguf and gets it registered in
@@ -154,6 +162,14 @@ route("POST", "/api/tts/import-model", async (req, res, url) => {
   if (!hasGgufMagic(part)) {
     try { fs.unlinkSync(part); } catch (_) {}
     throw httpError(400, `${filename} is not a GGUF model.`);
+  }
+  // Refuse a package audio.cpp cannot load now, instead of saving a file that
+  // only fails later with "quantized tensor byte size mismatch".
+  const compat = inspectGguf(part);
+  if (!compat.ok) {
+    try { fs.unlinkSync(part); } catch (_) {}
+    try { fs.rmdirSync(folder); } catch (_) {}
+    throw httpError(400, `${filename} was not imported. ${compat.error}`);
   }
   fs.renameSync(part, target);
   // A hand-imported model gets its own default-voice folder, like a download.

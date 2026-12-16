@@ -22,7 +22,7 @@ const { APP, DIRS, portableEnv, exists } = require("./env");
 const STAGE_ROOT = path.join(APP, "staged-backends");
 const BACKUP_ROOT = path.join(APP, "portable", "backup", "backend-updates");
 const STATE_FILE = path.join(APP, "logs", "backend-versions.json");
-const USER_AGENT = "Uncensored-Local-Studio/1.0 (+https://github.com/techjarves/Uncensored-Local-Studio)";
+const USER_AGENT = "Uncensored-Local-Studio/1.0 (+https://github.com/zadvik456/local-ai-studio)";
 const LATEST_TTL_MS = 10 * 60 * 1000;
 
 let running = false;
@@ -55,14 +55,25 @@ function request(url, redirects = 6) {
 }
 
 async function fetchText(url) {
-  const res = await request(url);
-  return new Promise((resolve, reject) => {
-    let data = "";
-    res.setEncoding("utf8");
-    res.on("data", (chunk) => { data += chunk; });
-    res.on("end", () => resolve(data));
-    res.on("error", reject);
-  });
+  // GitHub closes a socket now and then ("aborted"); one retry turns that into
+  // a slow check instead of a failed backend row.
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await request(url);
+      return await new Promise((resolve, reject) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => resolve(data));
+        res.on("error", reject);
+      });
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 800));
+    }
+  }
+  throw lastError;
 }
 
 function resolveFinalUrl(url, redirects = 6) {
@@ -519,7 +530,11 @@ async function updateTarget(spec, target, latestTag, assets, state) {
   const backend = BACKENDS[spec];
   const asset = backend.asset(assets, target.variant);
   if (!asset) {
-    return { variant: target.variant, status: "no-asset", error: "No published build matches this backend and platform" };
+    return {
+      variant: target.variant,
+      status: "no-asset",
+      error: `The latest ${backend.label} release (${latestTag}) has no prebuilt build for this system, so there is nothing to install. The installed build keeps working.`,
+    };
   }
 
   const installed = backend.detect(target.dir, target.bin);
@@ -567,7 +582,7 @@ async function updateTarget(spec, target, latestTag, assets, state) {
   return {
     variant: target.variant,
     status: "updated",
-    installed: installed.version || installed.commit || "unknown",
+    installed: after.version || after.commit || installed.version || installed.commit || "unknown",
     latest: latestTag,
     asset: asset.name,
     verified,
@@ -677,7 +692,7 @@ async function checkOnly() {
         const hasAsset = backendTargets.some((target) => Boolean(spec.asset(assets, target.variant)));
         if (!hasAsset) {
           row.status = "no-asset";
-          row.error = "No published build matches this backend and platform";
+          row.error = `The latest release (${tag}) has no prebuilt build for this system. The installed build keeps working.`;
         } else {
           row.updateAvailable = updateNeeded(id, tag, installed, {});
           row.status = row.updateAvailable ? "update-available" : "up-to-date";

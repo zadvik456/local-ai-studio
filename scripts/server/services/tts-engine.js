@@ -13,13 +13,14 @@ const {
   DIRS, APP, portableEnv, formatBytes, statSize, exists, listDir, hasGgufMagic,
 } = require("./env");
 const { gpuVendor } = require("./hardware");
+const { inspectGguf } = require("./gguf-compat");
 
 const AUDIOCPP = path.join(DIRS.ttsRuntime, "audiocpp_cli");
 
 // audio.cpp ships one self-contained build per compute backend. The CPU build is
 // bundled with the app; Vulkan/CUDA builds are downloaded on demand into their
 // own folder so the CPU runtime keeps working even when a GPU build is broken.
-const AUDIO_VERSION = "v0.9.6";
+const AUDIO_VERSION = "v0.9.7";
 const AUDIO_RELEASE = `https://github.com/0xShug0/audio.cpp/releases/download/${AUDIO_VERSION}`;
 const RUNTIME_BACKENDS = {
   cpu: {
@@ -27,8 +28,13 @@ const RUNTIME_BACKENDS = {
     label: "CPU",
     dir: DIRS.ttsRuntime,
     vendors: [],
-    assets: {},
-    downloadSize: 0,
+    // The CPU archive carries both audiocpp_cli and the audiocpp_server the TTS
+    // engine talks to. Without it a GGUF model cannot load at all.
+    assets: {
+      linux: `${AUDIO_RELEASE}/audio-${AUDIO_VERSION}-bin-ubuntu-x64-cpu.tar.gz`,
+      win32: `${AUDIO_RELEASE}/audio-${AUDIO_VERSION}-bin-windows-x64-cpu.zip`,
+    },
+    downloadSize: 68312820,
   },
   vulkan: {
     id: "vulkan",
@@ -437,6 +443,7 @@ const FAMILY_PROFILES = {
   zonos2: { family: "zonos2", label: "ZONOS2", task: ["tts", "clone"], voiceCloning: true, voices: [], supportsReferenceText: false },
   zonos3: { family: "zonos3", label: "ZONOS3-Mini", task: ["tts", "clone"], voiceCloning: true, voices: [], supportsReferenceText: false },
   neutts: { family: "neutts", label: "NeuTTS", task: ["tts"], voiceCloning: false, voices: [], supportsReferenceText: false },
+  vibevoice: { family: "vibevoice", label: "VibeVoice", task: ["tts", "clone"], voiceCloning: true, voices: [], supportsReferenceText: true },
   pocket_tts: { family: "pocket_tts", label: "PocketTTS", task: ["tts", "clone"], voiceCloning: true, voices: [], supportsReferenceText: true },
   qwen3_tts: { family: "qwen3_tts", label: "Qwen3 TTS", task: ["tts", "clone"], voiceCloning: true, voices: [], supportsReferenceText: true },
 };
@@ -920,6 +927,8 @@ function guessFamily(name) {
   if (n.includes("glm") && n.includes("tts")) return "glm_tts";
   if (n.includes("f5-tts") || n.includes("f5_tts") || n.includes("habibi")) return "f5_tts";
   if (n.includes("neutts")) return "neutts";
+  if (n.includes("vibevoice") && n.includes("asr")) return "vibevoice_asr";
+  if (n.includes("vibevoice")) return "vibevoice";
   if (n.includes("voxcpm2")) return "voxcpm2";
   if (n.includes("voxcpm")) return "voxcpm1";
   if (n.includes("kokoro")) return "kokoro_tts";
@@ -2197,6 +2206,8 @@ async function synthGguf(options) {
       "Delete it in Model Manager and download the model again."
     );
   }
+  const compat = inspectGguf(modelPath);
+  if (!compat.ok) throw new Error(compat.error);
 
   const family = resolveFamily(modelPath, options.family);
   const started = await startAudioServer(options.backend || options.device || state.device || "cpu", {
@@ -2396,7 +2407,26 @@ function activeDownload() {
   return null;
 }
 
-function downloadModel(url, filename) {
+// Every download this engine knows about, newest state first. Used by the
+// shared Downloads popup, which lists image, text and voice downloads together.
+function downloadList() {
+  return Array.from(downloadState.values()).map((entry) => ({
+    id: entry.filename,
+    filename: entry.filename,
+    kind: "tts",
+    status: entry.status,
+    progress: Number(entry.progress) || 0,
+    speedBytes: Number(entry.speed) || 0,
+    eta: Number(entry.eta) || 0,
+    totalBytes: Number(entry.totalBytes) || 0,
+    downloadedBytes: Number(entry.downloadedBytes) || 0,
+    error: entry.error || "",
+  }));
+}
+
+// One connection, no resume. Used for small files and when the server does not
+// support range requests.
+function downloadSequential(url, filename) {
   const rawUrl = String(url || "").trim();
   const rawName = String(filename || "").trim();
   // Multi-file packs (ZONOS2/ZONOS3) download every GGUF into their folder.
@@ -2498,6 +2528,247 @@ function downloadModel(url, filename) {
   });
 }
 
+// ── background, resumable, multi-connection downloads ───────────────────────
+// Hugging Face limits one connection to roughly 100 KB/s on a slow link, so a
+// 1.8 GB GGUF takes hours on one socket. Four range connections run about four
+// times faster, and each part file is kept so a stopped download resumes.
+const DOWNLOAD_THREADS = 4;
+const PARALLEL_MIN_BYTES = 16 * 1024 * 1024;
+
+function requestOnce(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    https.get(url, { headers: { "User-Agent": "UncensoredAIStudio/1.0", ...headers } }, resolve)
+      .on("error", reject);
+  });
+}
+
+// Follow the redirect chain and read the real file size. A one byte range
+// request tells us whether the CDN honours ranges (needed for parallel parts).
+async function probeRemote(url) {
+  let current = String(url);
+  for (let i = 0; i < 8; i++) {
+    const res = await requestOnce(current, { Range: "bytes=0-0" });
+    if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+      res.resume();
+      current = new URL(res.headers.location, current).toString();
+      continue;
+    }
+    res.resume();
+    const match = /\/(\d+)\s*$/.exec(String(res.headers["content-range"] || ""));
+    const totalBytes = match ? Number(match[1]) : Number(res.headers["content-length"]) || 0;
+    return { url: current, totalBytes, ranges: res.statusCode === 206 && totalBytes > 0 };
+  }
+  throw new Error("Too many redirects");
+}
+
+// Download one byte range into `file`, appending after the bytes already there.
+// Drops and early closes are retried from the current file size.
+function downloadRange(url, file, start, end, onBytes, retries = 6) {
+  return new Promise((resolve) => {
+    const attempt = (tries) => {
+      let have = 0;
+      try { have = fs.statSync(file).size; } catch (_) {}
+      const expect = end - start + 1;
+      if (have >= expect) return resolve({ ok: true });
+      const from = start + have;
+      const out = fs.createWriteStream(file, { flags: "a" });
+      const retry = (reason) => {
+        out.end(() => {
+          if (tries >= retries) return resolve({ ok: false, error: `${reason} (after ${tries} retries)` });
+          setTimeout(() => attempt(tries + 1), 1000 * (tries + 1));
+        });
+      };
+      const req = https.get(url, { headers: { "User-Agent": "UncensoredAIStudio/1.0", Range: `bytes=${from}-${end}` } }, (res) => {
+        if (res.statusCode !== 206 && res.statusCode !== 200) {
+          res.resume();
+          return retry(`Download failed (HTTP ${res.statusCode})`);
+        }
+        res.on("data", (chunk) => {
+          onBytes(chunk.length);
+          if (!out.write(chunk)) { res.pause(); out.once("drain", () => res.resume()); }
+        });
+        res.on("end", () => {
+          out.end(() => {
+            let size = 0;
+            try { size = fs.statSync(file).size; } catch (_) {}
+            if (size >= expect) return resolve({ ok: true });
+            if (tries >= retries) return resolve({ ok: false, error: `Connection closed early (${size}/${expect} bytes)` });
+            setTimeout(() => attempt(tries + 1), 1000 * (tries + 1));
+          });
+        });
+        res.on("error", (err) => retry(err.message || "connection error"));
+      });
+      req.on("error", (err) => retry(err.message || "connection error"));
+      req.setTimeout(120000, () => req.destroy(new Error("no data for 2 minutes")));
+    };
+    attempt(0);
+  });
+}
+
+function concatFiles(parts, target) {
+  return new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(target);
+    out.on("error", reject);
+    out.on("finish", resolve);
+    let index = 0;
+    const next = () => {
+      if (index >= parts.length) return out.end();
+      const input = fs.createReadStream(parts[index++]);
+      input.on("error", reject);
+      input.on("end", next);
+      input.pipe(out, { end: false });
+    };
+    next();
+  });
+}
+
+async function downloadParallel(entry, url, folder, name) {
+  const probe = await probeRemote(url);
+  if (!probe.ranges || probe.totalBytes < PARALLEL_MIN_BYTES) return null;
+
+  const target = path.join(folder, name);
+  const stem = `${target}.part`;
+  entry.totalBytes = probe.totalBytes;
+
+  const ranges = [];
+  for (let i = 0; i < DOWNLOAD_THREADS; i++) {
+    const start = Math.floor((probe.totalBytes * i) / DOWNLOAD_THREADS);
+    const end = Math.floor((probe.totalBytes * (i + 1)) / DOWNLOAD_THREADS) - 1;
+    if (end < start) continue;
+    const file = `${stem}.c${i}`;
+    let have = 0;
+    try { have = fs.statSync(file).size; } catch (_) {}
+    const expect = end - start + 1;
+    if (have > expect) { try { fs.truncateSync(file, expect); } catch (_) {} have = expect; }
+    entry.downloadedBytes += have;
+    ranges.push({ file, start: start + have, end });
+  }
+
+  const startedAt = Date.now();
+  let lastTick = startedAt;
+  let lastBytes = entry.downloadedBytes;
+  const onBytes = (bytes) => {
+    entry.downloadedBytes += bytes;
+    const now = Date.now();
+    if (now - lastTick < 500) return;
+    const speed = ((entry.downloadedBytes - lastBytes) * 1000) / (now - lastTick);
+    entry.speed = speed;
+    entry.progress = entry.totalBytes ? Math.min(99, Math.round((entry.downloadedBytes / entry.totalBytes) * 100)) : 0;
+    entry.eta = speed > 0 ? Math.round((entry.totalBytes - entry.downloadedBytes) / speed) : null;
+    lastTick = now;
+    lastBytes = entry.downloadedBytes;
+  };
+
+  log(`[tts] multi-connection download: ${name} (${formatBytes(probe.totalBytes)}, ${DOWNLOAD_THREADS} connections)`);
+  const results = await Promise.all(ranges.map((range) => downloadRange(probe.url, range.file, range.start, range.end, onBytes)));
+  const failed = results.find((result) => !result.ok);
+  if (failed) return { ok: false, error: failed.error };
+
+  // Never assemble or delete part files unless every part is really complete:
+  // a second job for the same file used to reuse and then delete these files.
+  for (const range of ranges) {
+    const expect = range.end - range.start + 1;
+    const have = statSize(range.file);
+    if (have < expect) {
+      return { ok: false, error: `Part file is short (${formatBytes(have)} of ${formatBytes(expect)}). Press download again to resume.` };
+    }
+  }
+
+  const part = `${target}.assembling`;
+  try { fs.unlinkSync(part); } catch (_) {}
+  await concatFiles(ranges.map((range) => range.file), part);
+  const size = statSize(part);
+  if (entry.totalBytes && size !== entry.totalBytes) {
+    try { fs.unlinkSync(part); } catch (_) {}
+    return { ok: false, error: `Downloaded ${formatBytes(size)} of ${formatBytes(entry.totalBytes)}. Press download again to resume.` };
+  }
+  if (!hasGgufMagic(part)) {
+    try { fs.unlinkSync(part); } catch (_) {}
+    return { ok: false, error: "Downloaded file is not a GGUF model (bad URL or error page)." };
+  }
+  fs.renameSync(part, target);
+  // The finished file is in place, so the part files may go now.
+  for (const range of ranges) { try { fs.unlinkSync(range.file); } catch (_) {} }
+  entry.status = "complete";
+  entry.progress = 100;
+  entry.sizeBytes = size;
+  entry.speed = 0;
+  entry.eta = 0;
+  log(`[tts] downloaded ${name} (${formatBytes(size)})`);
+  ensureF5Vocab(folder, name);
+  provisionVoice(target);
+  return { ok: true, filename: name, sizeBytes: size, model: { filename: name, installed: true } };
+}
+
+// Names with a download running right now. A read-only status check is not
+// enough (two clicks could pass it), so this Set is the real lock.
+const inflight = new Set();
+
+function downloadModel(url, filename) {
+  const rawUrl = String(url || "").trim();
+  const rawName = String(filename || "").trim();
+  const requested = catalogModels().find((m) => m.package && (m.id === rawName || m.filename === rawName || m.url === rawUrl));
+  if (requested) return downloadPackage(requested);
+  const name = path.basename(rawName || decodeURIComponent(String(rawUrl.split("?")[0]).split("/").pop() || ""));
+  if (!/^https?:\/\//i.test(rawUrl)) {
+    return Promise.resolve({ ok: false, error: "A direct https:// model URL is required." });
+  }
+  if (!/\.gguf$/i.test(name)) {
+    return Promise.resolve({ ok: false, error: "TTS GGUF downloads must end in .gguf." });
+  }
+  if (inflight.has(name)) {
+    return Promise.resolve({ ok: true, filename: name, started: true, already: true });
+  }
+  inflight.add(name);
+  const folder = path.join(DIRS.ttsModels, name.replace(/\.gguf$/i, ""));
+  fs.mkdirSync(folder, { recursive: true });
+  const entry = {
+    filename: name, status: "downloading", downloadedBytes: 0, totalBytes: 0,
+    progress: 0, speed: 0, eta: null, error: "",
+  };
+  downloadState.set(name, entry);
+
+  return (async () => {
+    try {
+      try {
+        const result = await downloadParallel(entry, rawUrl, folder, name);
+        if (result) {
+          if (!result.ok) { entry.status = "error"; entry.error = result.error || "Download failed."; }
+          return result;
+        }
+      } catch (err) {
+        log(`[tts] multi-connection download failed: ${err.message || err}; using one connection`);
+      }
+      return await downloadSequential(rawUrl, name);
+    } finally {
+      inflight.delete(name);
+    }
+  })();
+}
+
+// Start a download in the background and answer at once, so the panel's
+// progress bar starts moving instead of waiting for a 2 GB file.
+function startModelDownload(url, filename) {
+  const rawUrl = String(url || "").trim();
+  const rawName = String(filename || "").trim();
+  const found = catalogModels().find((m) => m.package && (m.id === rawName || m.filename === rawName || m.url === rawUrl));
+  const key = found ? (found.filename || found.id || found.package.targetDir) : path.basename(rawName || rawUrl.split("?")[0].split("/").pop() || "");
+  const current = key ? downloadState.get(key) : null;
+  if (current && current.status === "downloading") {
+    return { ok: true, filename: key, started: true, already: true, message: "This download is already running." };
+  }
+  if (!found) {
+    if (!/^https?:\/\//i.test(rawUrl)) return { ok: false, error: "A direct https:// model URL is required." };
+    if (!/\.gguf$/i.test(key)) return { ok: false, error: "TTS GGUF downloads must end in .gguf." };
+  }
+  downloadModel(rawUrl, key).catch((err) => {
+    log(`[tts] download error: ${err.message || err}`);
+    const record = downloadState.get(key);
+    if (record) { record.status = "error"; record.error = err.message || String(err); }
+  });
+  return { ok: true, filename: key, started: true, message: `Downloading ${key}.` };
+}
+
 // Delete a model by its UI name, its file name or its folder name. The whole
 // model folder goes away so a single-file model leaves no empty folder behind.
 function deleteModel(name) {
@@ -2536,6 +2807,11 @@ async function start(options = {}) {
         ok: false,
         error: `${path.basename(modelPath)} is not a valid GGUF model (stub or partial download). Delete it in Model Manager and download it again.`,
       };
+    }
+    const compat = inspectGguf(modelPath);
+    if (!compat.ok) {
+      state.error = compat.error;
+      return { ok: false, error: compat.error };
     }
     // Remember the family this load was started with. That is the "it saves it"
     // memory for models audio.cpp cannot identify on its own.
@@ -2786,12 +3062,14 @@ module.exports = {
   status,
   speak,
   downloadModel,
+  startModelDownload,
   deleteModel,
   saveVoiceTranscript,
   findVoicePath,
   provisionVoice,
   downloadProgress,
   activeDownload,
+  downloadList,
   fetchRepoCatalog,
   catalogModels,
   runtimeInstalled,

@@ -11,32 +11,58 @@ import {
 const EMPTY_STATUS = { ready: false, running: false, settings: {} };
 const IMAGE_ATTACHMENT_RE = /^image\/(png|jpe?g|webp|gif)$/i;
 
-// Thinking arrives either as native reasoning_content (template flag) or as
-//  thinking…</think> tags inside the content (prompt fallback). Handle both.
 function splitThinking(text) {
   const raw = String(text || "");
-  const open = raw.search(/<think\b[^>]*>/i);
-  if (open === -1) return { answer: raw, reasoning: "" };
-  const head = raw.slice(0, open);
-  const body = raw.slice(open).replace(/^<think\b[^>]*>/i, "");
-  const close = body.match(/<\/think>/i);
-  if (!close) return { answer: head, reasoning: body };
-  return {
-    answer: `${head}${body.slice(close.index + close[0].length)}`.trim(),
-    reasoning: body.slice(0, close.index),
-  };
+  let answer = "";
+  let reasoning = "";
+  let rest = raw;
+  while (true) {
+    const open = rest.search(/<think\b[^>]*>/i);
+    if (open === -1) break;
+    answer += rest.slice(0, open);
+    const openTag = rest.slice(open).match(/^<think\b[^>]*>/i)[0];
+    const afterOpen = rest.slice(open + openTag.length);
+    const close = afterOpen.search(/<\/think>/i);
+    if (close === -1) {
+      reasoning += afterOpen;
+      rest = "";
+      break;
+    }
+    reasoning += afterOpen.slice(0, close);
+    rest = afterOpen.slice(close + "</think>".length);
+  }
+  answer += rest;
+  answer = answer.replace(/<\/?think\b[^>]*>/gi, "").trim();
+  return { answer, reasoning: reasoning.trim() };
 }
 
-function ThinkingBlock({ text, live }) {
+function ThinkingBlock({ text, live, title }) {
   const [open, setOpen] = useState(Boolean(live));
+  const contentRef = useRef(null);
+  useEffect(() => {
+    if (!live || !open) return;
+    const el = contentRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [text, live, open]);
   if (!text) return null;
   return (
-    <div className="chat-thinking-container">
+    <div className={`chat-thinking-container${live ? " is-live" : ""}`}>
       <button type="button" className="chat-thinking-header" onClick={() => setOpen((v) => !v)}>
-        <span className="chat-thinking-title">{live ? "Thinking…" : "Thought process"}</span>
+        <span className="chat-thinking-title">{title || (live ? "Thinking…" : "Thought process")}</span>
         <ChevronDown size={12} className={`text-chat-chevron${open ? " flipped" : ""}`} />
       </button>
-      {open && <div className="chat-thinking-content">{text}</div>}
+      {open && <div className="chat-thinking-content" ref={contentRef}>{text}</div>}
+    </div>
+  );
+}
+
+function StageBlock({ label }) {
+  return (
+    <div className="chat-thinking-container chat-stage-container is-live" role="status" aria-live="polite">
+      <div className="chat-thinking-header chat-stage-header">
+        <span className="chat-thinking-title">{label}</span>
+        <span className="chat-typing chat-stage-typing"><i /><i /><i /></span>
+      </div>
     </div>
   );
 }
@@ -50,13 +76,97 @@ function readFileAsDataUrl(file) {
   });
 }
 
-function readFileAsText(file) {
+const MAX_TEXT_CHARS = 12000;
+const TEXT_HEAD_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_EDGE = 1400;
+
+function readFileAsText(file, maxBytes = Infinity) {
+  const blob = Number.isFinite(maxBytes) && file.size > maxBytes ? file.slice(0, maxBytes) : file;
+  if (typeof blob.text === "function") return blob.text();
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
     reader.onerror = () => reject(reader.error || new Error("Could not read file"));
-    reader.readAsText(file);
+    reader.readAsText(blob);
   });
+}
+
+async function prepareImageAttachment(file) {
+  let source = null;
+  try {
+    source = await createImageBitmap(file);
+  } catch (_) {
+    source = null;
+  }
+  if (!source) return await readFileAsDataUrl(file);
+  try {
+    const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(source.width, source.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(source.width * scale));
+    canvas.height = Math.max(1, Math.round(source.height * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } catch (_) {
+    return await readFileAsDataUrl(file);
+  } finally {
+    try { source.close?.(); } catch (_) {}
+  }
+}
+
+function estimateTokens(text) {
+  return Math.ceil(String(text || "").length / 4);
+}
+
+function isLineByLineRequest(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t) return false;
+  return (
+    /line\s*by\s*line/i.test(t) ||
+    /\bone\s+per\s+line\b/i.test(t) ||
+    /\bnumber\s+each\s+line\b/i.test(t) ||
+    /\bwith\s+(a\s+)?numbers?\b/i.test(t) ||
+    /\bnumber(ed)?\b[^\n]{0,30}\b(lines?|list|repl(y|ies)|answers?|responses?|output)\b/i.test(t) ||
+    /\b(lines?|list|repl(y|ies)|answers?|responses?|output)\b[^\n]{0,30}\bnumber(ed)?\b/i.test(t) ||
+    /\b\d{1,2}\s*-\s*\d{2,4}\b[^\n]{0,20}\b(lines?|list|repl(y|ies)|answers?|responses?)\b/i.test(t)
+  );
+}
+
+// Turn a messy reply into a clean numbered list: one item per line, numbers
+// in order from 1. Handles inline "1. ... 2. ..." runs and stray bullets.
+function formatLineByLineAnswer(answer) {
+  let text = String(answer || "");
+  text = text.replace(/<\/?think>/gi, "").replace(/\*\*/g, "").replace(/`/g, "");
+  // Break inline numbered items onto their own lines.
+  const markerCount = (text.match(/(?:^|\s)\d{1,3}[\.\)]\s+/g) || []).length;
+  if (markerCount >= 2) {
+    text = text.replace(/([^\n])\s+(?=\d{1,3}[\.\)]\s+)/g, "$1\n");
+  }
+  const items = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    // Remove an existing number or bullet at the start of the line.
+    // Drop a short intro or outro line that is not a list item.
+    if (/^(here(?:'s| is| are)\b|below are\b|sure\b|okay\b|of course\b)/i.test(line) && line.length < 120) continue;
+    line = line.replace(/^(?:\d{1,4}[\.\)\:]|[-*•])\s*/, "").trim();
+    if (!line) continue;
+    items.push(line);
+  }
+  return items.map((item, i) => `${i + 1}. ${item}`);
+}
+
+function renderAnswerContent(answer, isLineByLine) {
+  if (!answer) return null;
+  if (isLineByLine) {
+    const lines = formatLineByLineAnswer(answer);
+    return lines.map((line, i) => (
+      <div key={i} className="chat-line">
+        {line}
+      </div>
+    ));
+  }
+  return <div dangerouslySetInnerHTML={{ __html: answer }} />;
 }
 
 function TextChat({
@@ -86,10 +196,38 @@ function TextChat({
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelPickerModels, setModelPickerModels] = useState([]);
   const [modelPickerLoading, setModelPickerLoading] = useState(false);
-  const [useWeb, setUseWeb] = useState(false);
+  const [useWeb, setUseWeb] = useState(Boolean(textSettings?.useWeb));
   const [enableThinking, setEnableThinking] = useState(Boolean(textSettings?.enableThinking));
+  const thinkingRef = useRef(Boolean(textSettings?.enableThinking));
+  const webRef = useRef(Boolean(textSettings?.useWeb));
+
+  const toggleThinking = useCallback(() => {
+    const next = !thinkingRef.current;
+    thinkingRef.current = next;
+    setEnableThinking(next);
+    setTextSettings?.((cur) => ({ ...(cur || {}), enableThinking: next }));
+  }, [setTextSettings]);
+
+  const toggleWeb = useCallback(() => {
+    const next = !webRef.current;
+    webRef.current = next;
+    setUseWeb(next);
+    setTextSettings?.((cur) => ({ ...(cur || {}), useWeb: next }));
+  }, [setTextSettings]);
   const [attachments, setAttachments] = useState([]);
   const [attaching, setAttaching] = useState(false);
+
+  useEffect(() => {
+    const value = Boolean(textSettings?.enableThinking);
+    thinkingRef.current = value;
+    setEnableThinking(value);
+  }, [textSettings?.enableThinking]);
+
+  useEffect(() => {
+    const value = Boolean(textSettings?.useWeb);
+    webRef.current = value;
+    setUseWeb(value);
+  }, [textSettings?.useWeb]);
 
   const messagesEndRef = useRef(null);
   const textareaRef = useRef(null);
@@ -98,9 +236,6 @@ function TextChat({
   const loadedConversationRef = useRef(null);
   const messagesRef = useRef([]);
 
-  // The single source of truth for the message list. Using the ref keeps
-  // chat finalisation from writing a stale snapshot back and erasing
-  // messages that arrived meanwhile.
   const applyMessages = useCallback((updater) => {
     const next = typeof updater === "function" ? updater(messagesRef.current) : updater;
     messagesRef.current = next;
@@ -109,7 +244,6 @@ function TextChat({
 
   const isRealConversation = !incognito;
 
-  /* ── status polling ─────────────────────────────────────────── */
   const loadStatus = useCallback(async () => {
     const s = await getLlmStatus();
     if (!s) return null;
@@ -134,7 +268,6 @@ function TextChat({
     setIsLlmLoaded(Boolean(status.ready));
   }, [status.ready, setIsLlmLoaded]);
 
-  /* ── conversation restore (never lose a chat) ───────────────── */
   useEffect(() => {
     const conv = (conversations || []).find((c) => c.id === activeConversationId);
     if (!conv) {
@@ -152,6 +285,7 @@ function TextChat({
         error: Boolean(m.error),
         kind: m.kind,
         reasoning: typeof m.reasoning === "string" ? m.reasoning : "",
+        lineByLine: typeof m.lineByLine === "boolean" ? m.lineByLine : undefined,
         attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
         modelContent: m.modelContent,
         trace: Array.isArray(m.trace) ? m.trace : undefined,
@@ -165,7 +299,6 @@ function TextChat({
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [messages]);
 
-  /* ── model picker ───────────────────────────────────────────── */
   useEffect(() => {
     if (!modelPickerOpen) { setModelPickerModels([]); return; }
     let cancelled = false;
@@ -191,11 +324,20 @@ function TextChat({
     setActiveModel(modelId);
     setServerRunning(true);
     setIsLlmLoaded(false);
-    // Keep the conversation on screen while the new model loads.
     try {
       await startLlm(modelId, {
-        contextSize: model?.contextSize,
-        gpuLayers: model?.gpuLayers,
+        threads: textSettings?.threads,
+        contextSize: model?.contextSize ?? (textSettings?.contextSize || 0),
+        gpuLayers: model?.gpuLayers ?? textSettings?.gpuLayers,
+        enableThinking,
+        flashAttn: textSettings?.flashAttn,
+        cacheTypeK: textSettings?.cacheTypeK,
+        cacheTypeV: textSettings?.cacheTypeV,
+        mlock: textSettings?.mlock,
+        cachePrompt: textSettings?.cachePrompt,
+        defragThold: textSettings?.defragThold,
+        batchSize: textSettings?.batchSize,
+        ubatchSize: textSettings?.ubatchSize,
         performanceProfile: textSettings?.performanceProfile,
         preferredBackend: textSettings?.preferredBackend,
       });
@@ -203,9 +345,8 @@ function TextChat({
       showAlert?.({ title: "Could not start model", message: err?.message || String(err), danger: true });
     }
     loadStatus();
-  }, [setActiveModel, setServerRunning, setIsLlmLoaded, textSettings, showAlert, loadStatus]);
+  }, [setActiveModel, setServerRunning, setIsLlmLoaded, textSettings, enableThinking, showAlert, loadStatus]);
 
-  /* ── persistence ────────────────────────────────────────────── */
   const persist = useCallback((msgs) => {
     if (!isRealConversation) return;
     const model = status.settings?.model || "";
@@ -219,8 +360,7 @@ function TextChat({
     saveConversationState?.(id, msgs, model, title);
   }, [isRealConversation, status.settings, activeConversationId, setActiveConversationId, saveConversationState]);
 
-  /* ── plain chat ─────────────────────────────────────────────── */
-  const sendChat = useCallback(async (modelUserContent) => {
+  const sendChat = useCallback(async (modelUserContent, lineByLine = false) => {
     const systemPrompt = typeof textSettings?.systemPrompt === "string" && textSettings.systemPrompt.trim()
       ? textSettings.systemPrompt.trim()
       : "You are a helpful local AI assistant.";
@@ -232,7 +372,6 @@ function TextChat({
         const content = m.modelContent ?? m.content;
         if (content) modelMessages.push({ role: "user", content });
       } else if (m.role === "assistant") {
-        // Never replay hidden reasoning tokens to the model.
         const answer = splitThinking(m.content).answer;
         if (answer) modelMessages.push({ role: "assistant", content: answer });
       }
@@ -243,18 +382,36 @@ function TextChat({
 
     abortRef.current = new AbortController();
     const assistantId = crypto.randomUUID();
+    const initialStage = useWeb ? "searching" : (enableThinking ? "thinking" : "");
     applyMessages((prev) => [...prev, {
       id: assistantId, role: "assistant", content: "", reasoning: "", timestamp: Date.now(), streamed: true,
+      lineByLine,
+      stage: initialStage,
+      stageText: initialStage === "searching" ? "Searching the web…" : (initialStage === "thinking" ? "Thinking…" : ""),
     }]);
 
     let assistantContent = "";
     let assistantReasoning = "";
+    let flushTimer = null;
+    let lastFlush = 0;
+    const flushStream = () => {
+      flushTimer = null;
+      lastFlush = Date.now();
+      applyMessages((prev) => prev.map((m) => (m.id === assistantId
+        ? { ...m, content: assistantContent, reasoning: assistantReasoning }
+        : m)));
+    };
+    const scheduleFlush = () => {
+      if (flushTimer) return;
+      const wait = Math.max(0, 100 - (Date.now() - lastFlush));
+      flushTimer = setTimeout(flushStream, wait);
+    };
     try {
       const result = await streamChatWithLlm(
         modelMessages,
         {
           temperature: textSettings?.temperature,
-          maxTokens: textSettings?.maxTokens,
+          maxTokens: -1,
           topP: textSettings?.topP,
           topK: textSettings?.topK,
           minP: textSettings?.minP,
@@ -262,40 +419,45 @@ function TextChat({
           seed: textSettings?.seed,
           enableThinking,
           useWeb,
+          onStatus: (st) => {
+            if (!st?.stage) return;
+            applyMessages((prev) => prev.map((m) => (m.id === assistantId
+              ? { ...m, stage: st.stage, stageText: st.message || "" }
+              : m)));
+          },
           signal: abortRef.current.signal,
         },
         (_delta, content, _reasoningDelta, reasoningContent) => {
           if (typeof content === "string") assistantContent = content;
           if (typeof reasoningContent === "string") assistantReasoning = reasoningContent;
-          applyMessages((prev) => prev.map((m) => (m.id === assistantId
-            ? { ...m, content: assistantContent, reasoning: assistantReasoning }
-            : m)));
+          scheduleFlush();
         }
       );
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
       if (result?.content != null) assistantContent = result.content;
       if (result?.reasoningContent != null) assistantReasoning = result.reasoningContent;
-      // Never leave an empty answer when the model produced reasoning only: show
-      // that text once, as the answer, instead of printing it twice (once as the
-      // thought block and again as the reply).
       if (!assistantContent.trim() && assistantReasoning.trim()) {
-        assistantContent = assistantReasoning.trim();
-        assistantReasoning = "";
+        assistantContent = "The model thought about this but did not write a final answer. Send the message again to get one.";
       }
       applyMessages((prev) => prev.map((m) => (m.id === assistantId
-        ? { ...m, content: assistantContent, reasoning: assistantReasoning, streamed: false }
+        ? { ...m, content: assistantContent, reasoning: assistantReasoning, streamed: false, stage: "", stageText: "" }
         : m)));
     } catch (err) {
       if (err?.name === "AbortError") {
         applyMessages((prev) => prev.map((m) => (m.id === assistantId
-          ? { ...m, content: `${m.content}\n[stopped]`, streamed: false }
+          ? { ...m, content: `${m.content}\n[stopped]`, streamed: false, stage: "", stageText: "" }
           : m)));
       } else {
-        applyMessages((prev) => [...prev, {
-          id: crypto.randomUUID(), role: "assistant", error: true, timestamp: Date.now(),
-          content: err?.message || "The model returned an error.",
-        }]);
+        applyMessages((prev) => [
+          ...prev.map((m) => (m.id === assistantId ? { ...m, streamed: false, stage: "", stageText: "" } : m)),
+          {
+            id: crypto.randomUUID(), role: "assistant", error: true, timestamp: Date.now(),
+            content: err?.message || "The model returned an error.",
+          },
+        ]);
       }
     } finally {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
       abortRef.current = null;
       persist(messagesRef.current);
     }
@@ -314,14 +476,17 @@ function TextChat({
 
     const textFiles = files.filter((f) => f.kind === "text");
     const images = files.filter((f) => f.kind === "image");
-    // Images stay usable without a projector: the server reads them locally
-    // (OCR + metadata) and hands the model text it can actually work with.
     const baseText = typed || `Review the attached file${files.length === 1 ? "" : "s"}.`;
     const textBlock = textFiles
       .map((f) => `\n\n--- Attached file: ${f.name} ---\n\`\`\`\n${f.text}\n\`\`\``)
       .join("");
-    const taskText = `${baseText}${textBlock}`;
-    const modelContent = images.length
+    const hasVision = Boolean(status.settings?.mmproj || status.settings?.supportsVision);
+    const imageNotes = images.length && !hasVision
+      ? images.map((f) => `\n\n[Attached image: ${f.name}. This model has no vision projector, so it cannot see the picture.]`).join("")
+      : "";
+    const taskText = `${baseText}${textBlock}${imageNotes}`;
+    const lineByLine = isLineByLineRequest(baseText);
+    const modelContent = images.length && hasVision
       ? [
         { type: "text", text: taskText },
         ...images.map((f) => ({ type: "image_url", image_url: { url: f.dataUrl } })),
@@ -336,16 +501,17 @@ function TextChat({
       role: "user",
       content: baseText,
       timestamp: Date.now(),
+      lineByLine,
       modelContent,
       attachments: files.map((f) => ({ name: f.name, size: f.size, kind: f.kind })),
     };
     applyMessages((prev) => [...prev, userMsg]);
     try {
-      await sendChat(modelContent);
+      await sendChat(modelContent, lineByLine);
     } finally {
       setIsBusy(false);
     }
-  }, [input, attachments, isBusy, status.ready, status.settings?.vision, showAlert, sendChat, applyMessages]);
+  }, [input, attachments, isBusy, status.ready, status.settings?.mmproj, status.settings?.supportsVision, showAlert, sendChat, applyMessages]);
 
   const handleAttachFiles = useCallback(async (event) => {
     const files = Array.from(event?.target?.files || []);
@@ -353,26 +519,31 @@ function TextChat({
     if (!files.length) return;
     setAttaching(true);
     const next = [];
+    const notes = [];
     for (const file of files) {
       try {
-        if (file.size > 12 * 1024 * 1024) {
-          showAlert?.({ title: "File too large", message: `${file.name} is larger than 12 MB.`, danger: true });
-          continue;
-        }
-        if (IMAGE_ATTACHMENT_RE.test(file.type) || /\.(png|jpe?g|webp|gif)$/i.test(file.name)) {
-          const dataUrl = await readFileAsDataUrl(file);
+        const isImage = IMAGE_ATTACHMENT_RE.test(file.type) || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+        if (isImage) {
+          const dataUrl = await prepareImageAttachment(file);
           next.push({ id: crypto.randomUUID(), name: file.name, size: file.size, kind: "image", dataUrl });
         } else {
-          const text = await readFileAsText(file);
+          const raw = await readFileAsText(file, TEXT_HEAD_BYTES);
+          const text = raw.replace(/\u0000/g, "");
           if (!text.trim()) {
-            showAlert?.({ title: "Empty file", message: `${file.name} contains no text.` });
+            notes.push(`${file.name} has no readable text.`);
             continue;
           }
-          next.push({ id: crypto.randomUUID(), name: file.name, size: file.size, kind: "text", text: text.slice(0, 120000) });
+          if (raw.length >= TEXT_HEAD_BYTES || text.length > MAX_TEXT_CHARS) {
+            notes.push(`${file.name} is large, so only the start of its text was added (about ${MAX_TEXT_CHARS} characters).`);
+          }
+          next.push({ id: crypto.randomUUID(), name: file.name, size: file.size, kind: "text", text: text.slice(0, MAX_TEXT_CHARS) });
         }
       } catch (err) {
         showAlert?.({ title: "Could not attach file", message: `${file.name}: ${err?.message || err}`, danger: true });
       }
+    }
+    if (notes.length) {
+      showAlert?.({ title: "File attached", message: notes.join(" ") });
     }
     setAttachments((prev) => [...prev, ...next].slice(0, 6));
     setAttaching(false);
@@ -399,26 +570,43 @@ function TextChat({
   }, [setActiveConversationId]);
 
   const loadPercent = Math.min(100, Math.max(0, Math.round(Number(status.loadProgress?.progress) || 0)));
+  const contextSize = Math.max(512, Number(status.settings?.contextSize) || 4096);
+  const usedTokens = messages.reduce((sum, m) => {
+    if (m.error) return sum;
+    return sum + estimateTokens(m.content) + 8;
+  }, 0);
+  const contextPercent = Math.min(100, Math.round((usedTokens / contextSize) * 100));
+  const contextTone = contextPercent >= 90 ? "#dc2626" : contextPercent >= 70 ? "#d97706" : "var(--md-sys-color-primary)";
+
   const modelLabel = status.ready && status.settings?.model
     ? status.settings.model.split(/[\\/]/).pop()
     : status.running
       ? (status.loadProgress?.phase && loadPercent < 100 ? `Loading ${loadPercent}%` : "Loading…")
       : "Select model";
 
-  /* ── render helpers ─────────────────────────────────────────── */
+  let lastUserLineByLine = false;
   const renderedMessages = messages.map((m) => {
     if (m.error) {
       return <div key={m.id} className="chat-error">{m.content}</div>;
     }
     const isUser = m.role === "user";
+    if (isUser) lastUserLineByLine = isLineByLineRequest(m.content);
     const split = isUser ? { answer: m.content, reasoning: "" } : splitThinking(m.content);
     const thought = m.reasoning || split.reasoning;
     const streaming = m.streamed && !m.content;
+    const stage = m.streamed ? m.stage : "";
+    const stageLabel = stage === "searching"
+      ? (m.stageText || "Searching the web…")
+      : stage === "thinking"
+        ? (m.stageText || "Thinking…")
+        : "";
+    const messageLineByLine = isUser ? false : (m.lineByLine ?? lastUserLineByLine);
     return (
       <div key={m.id} className={`chat-message-row${isUser ? " user" : " ai"}`}>
         <div className="chat-avatar">{isUser ? "U" : "AI"}</div>
         <div className="chat-bubble-wrap">
           <div className="chat-bubble">
+            {!isUser && !thought && stageLabel && m.streamed && !split.answer ? <StageBlock label={stageLabel} /> : null}
             {!isUser && thought ? <ThinkingBlock text={thought} live={Boolean(m.streamed)} /> : null}
             {m.attachments?.length > 0 && (
               <div className="chat-attachment-row">
@@ -431,7 +619,9 @@ function TextChat({
               </div>
             )}
             <div className="chat-content">
-              {split.answer || (streaming ? <span className="chat-typing"><i /><i /><i /></span> : "")}
+              {streaming
+                ? <span className="chat-typing"><i /><i /><i /></span>
+                : renderAnswerContent(split.answer, messageLineByLine)}
             </div>
           </div>
         </div>
@@ -520,6 +710,34 @@ function TextChat({
             </button>
           </div>
         </div>
+
+        {status.ready && (
+          <div
+            className="text-chat-context"
+            title={`Context use is an estimate: about ${usedTokens} of ${contextSize} tokens. Start a new chat or raise the context size near the limit.`}
+            style={{
+              display: "flex", alignItems: "center", gap: 10,
+              padding: "6px 18px 4px 18px",
+            }}
+          >
+            <span style={{ fontSize: ".7rem", fontWeight: 600, color: "var(--md-sys-color-on-surface-variant)", whiteSpace: "nowrap" }}>
+              Context
+            </span>
+            <div style={{
+              flex: 1, height: 6, borderRadius: 3,
+              background: "var(--md-sys-color-surface-variant)",
+              overflow: "hidden",
+            }}>
+              <div style={{
+                width: `${contextPercent}%`, height: "100%", borderRadius: 3,
+                background: contextTone, transition: "width .3s ease",
+              }} />
+            </div>
+            <span style={{ fontSize: ".7rem", color: "var(--md-sys-color-outline)", whiteSpace: "nowrap" }}>
+              {contextPercent}% · {(usedTokens / 1000).toFixed(1)}k / {(contextSize / 1000).toFixed(1)}k
+            </span>
+          </div>
+        )}
 
         {status.running && !status.ready && (
           <div className="text-chat-load-strip">
@@ -627,18 +845,20 @@ function TextChat({
                 <button
                   type="button"
                   className={`chat-composer-deepthink-btn tool-toggle${enableThinking ? " active" : ""}`}
-                  onClick={() => setEnableThinking((v) => !v)}
-                  title="DeepThink: let the model reason before it answers or calls a tool"
+                  aria-pressed={enableThinking}
+                  onClick={toggleThinking}
+                  title={enableThinking ? "DeepThink is on — click to turn it off" : "DeepThink is off — click to turn it on"}
                 >
-                  <Brain size={14} /><span>DeepThink</span>
+                  <Brain size={14} /><span>DeepThink {enableThinking ? "on" : "off"}</span>
                 </button>
                 <button
                   type="button"
                   className={`chat-composer-deepthink-btn tool-toggle${useWeb ? " active" : ""}`}
-                  onClick={() => setUseWeb((v) => !v)}
-                  title="Will search the web before it answers or plans"
+                  aria-pressed={useWeb}
+                  onClick={toggleWeb}
+                  title={useWeb ? "Web search is on — click to turn it off" : "Web search is off — click to turn it on"}
                 >
-                  <Globe size={14} /><span>Web</span>
+                  <Globe size={14} /><span>Web {useWeb ? "on" : "off"}</span>
                 </button>
 
                 {attachments.map((att) => (

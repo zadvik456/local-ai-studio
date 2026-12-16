@@ -1,4 +1,4 @@
-import React, { memo, useState, useRef, useCallback } from "react";
+import React, { memo, useState, useRef, useCallback, useEffect } from "react";
 import { AlertTriangle, Sparkles, Download, Copy, RefreshCw, Check, Sliders, Trash2, ImagePlus, Search, Globe, X, Maximize2 } from "lucide-react";
 import {
   generateImage,
@@ -17,8 +17,24 @@ import {
   scrapeImages,
   getImageSources,
   videoProxyUrl,
+  listLoras,
+  buildLoraPrompt,
 } from "../services/api";
 import WebScraperViewer from "./WebScraperViewer";
+
+// Every sampling method and scheduler the installed sd.cpp binary accepts
+// (`sd-server --help`). The list is sent to the backend as-is.
+const SD_SAMPLERS = [
+  "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2",
+  "ipndm", "ipndm_v", "lcm", "ddim_trailing", "tcd", "res_multistep", "res_2s",
+  "er_sde", "euler_cfg_pp", "euler_a_cfg_pp", "euler_ge", "dpm++2m_sde",
+  "dpm++2m_sde_bt", "lms",
+];
+const SD_SCHEDULERS = [
+  "auto", "discrete", "karras", "exponential", "ays", "gits", "sgm_uniform",
+  "simple", "smoothstep", "kl_optimal", "lcm", "bong_tangent", "ltx2",
+  "logit_normal", "flux2", "flux", "beta", "llada_image",
+];
 
 const GalleryItem = memo(({ img, idx, isSelected, onClick }) => {
   const handleClick = (e) => {
@@ -98,6 +114,7 @@ function Generator({
   const [selectedGalleryIndexes, setSelectedGalleryIndexes] = useState([]);
   const [baseImage, setBaseImage] = useState(null);
   const [addPrompt, setAddPrompt] = useState("");
+  const updateConstraint = (patch) => setConstraints((prev) => ({ ...prev, ...patch }));
   const [webSampleMode, setWebSampleMode] = useState(false);
   const [webSampleImage, setWebSampleImage] = useState(null);
   const [webSamplePending, setWebSamplePending] = useState(false);
@@ -165,7 +182,6 @@ function Generator({
           cacheTypeK: textSettings?.cacheTypeK,
           cacheTypeV: textSettings?.cacheTypeV,
           mlock: textSettings?.mlock,
-          mmap: textSettings?.mmap,
           cachePrompt: textSettings?.cachePrompt,
           defragThold: textSettings?.defragThold,
           batchSize: textSettings?.batchSize,
@@ -442,6 +458,8 @@ function Generator({
 
   // ── Core generation logic (extracted from the old handleGenerate) ──
   const doGenerate = async (initImage, promptText = prompt) => {
+    // LoRA choices travel in the prompt as <lora:name:weight> tags.
+    const finalPrompt = buildLoraPrompt(promptText, constraints.loras);
     // Auto-resize dimensions to supported values for the active backend
     let w = parseInt(constraints.width) || 512;
     let h = parseInt(constraints.height) || 512;
@@ -483,6 +501,9 @@ function Generator({
             (requestedBackend !== "openvino-npu" && parseInt(settings.steps) !== parseInt(constraints.steps)) ||
             (requestedBackend !== "openvino-npu" && Math.abs(parseFloat(settings.cfgScale) - parseFloat(constraints.cfgScale)) > 0.05) ||
             (requestedBackend !== "openvino-npu" && settings.sampler !== constraints.sampler) ||
+            (requestedBackend !== "openvino-npu" && (settings.scheduler || "auto") !== (constraints.scheduler || "auto")) ||
+            (requestedBackend !== "openvino-npu" && (parseInt(settings.clipSkip) || 1) !== (parseInt(constraints.clipSkip) || 1)) ||
+            (requestedBackend !== "openvino-npu" && (parseFloat(settings.guidance) || 0) !== (parseFloat(constraints.guidance) || 0)) ||
             (requestedBackend !== "openvino-npu" && parseInt(settings.threads) !== parseInt(constraints.threads)) ||
             Boolean(settings.useGpu) !== (constraints.useGpu !== false) ||
             parseInt(settings.width || 512) !== parseInt(constraints.width || 512) ||
@@ -724,7 +745,7 @@ function Generator({
     try {
       abortControllerRef.current = new AbortController();
       const result = await generateImage(
-        promptText,
+        finalPrompt,
         negativePrompt,
         constraints,
         activeModel,
@@ -740,7 +761,7 @@ function Generator({
       setGenerationSpeed("");
 
       const metadata = {
-        prompt: promptText,
+        prompt: finalPrompt,
         negativePrompt: negativePrompt,
         seed: result.seed,
         steps: constraints.steps,
@@ -1152,6 +1173,56 @@ await startServer(activeModel, constraints);
                     <span>Seed: {constraints.seed === -1 ? "Random" : constraints.seed}</span>
                   </div>
                 </div>
+              </div>
+
+              {/* sd.cpp sampling options + LoRA multi-select */}
+              <div className="m3-text-field">
+                <label className="m3-text-field-label">Sampling Options (sd.cpp)</label>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                  <div>
+                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>Sampler</span>
+                    <select
+                      className="m3-input"
+                      value={constraints.sampler || "euler_a"}
+                      onChange={(e) => updateConstraint({ sampler: e.target.value })}
+                      disabled={isGenerating}
+                    >
+                      {SD_SAMPLERS.map((s) => <option key={s} value={s}>{s}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>Scheduler</span>
+                    <select
+                      className="m3-input"
+                      value={constraints.scheduler || "auto"}
+                      onChange={(e) => updateConstraint({ scheduler: e.target.value })}
+                      disabled={isGenerating}
+                    >
+                      {SD_SCHEDULERS.map((s) => <option key={s} value={s}>{s}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>CLIP skip</span>
+                    <input
+                      type="number" className="m3-input" min={1} max={12}
+                      value={constraints.clipSkip ?? 1}
+                      onChange={(e) => updateConstraint({ clipSkip: Math.max(1, parseInt(e.target.value) || 1) })}
+                      disabled={isGenerating}
+                    />
+                  </div>
+                  <div>
+                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>Guidance (flow models)</span>
+                    <input
+                      type="number" className="m3-input" min={0} max={30} step={0.5}
+                      value={constraints.guidance ?? 0}
+                      onChange={(e) => updateConstraint({ guidance: Math.max(0, parseFloat(e.target.value) || 0) })}
+                      disabled={isGenerating}
+                    />
+                  </div>
+                </div>
+                <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>
+                  Auto scheduler and guidance 0 leave the model defaults alone.
+                </span>
               </div>
 
               {/* Generate Trigger Button */}

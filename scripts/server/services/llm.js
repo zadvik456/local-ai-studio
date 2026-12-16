@@ -390,7 +390,6 @@ async function start(options = {}) {
     cacheTypeK: options.cacheTypeK || saved.cacheTypeK || "f16",
     cacheTypeV: options.cacheTypeV || saved.cacheTypeV || "f16",
     mlock: Boolean(options.mlock),
-    mmap: options.mmap !== false,
     enableThinking: options.enableThinking !== false,
     cachePrompt: options.cachePrompt !== false,
     defragThold: options.defragThold,
@@ -421,7 +420,6 @@ async function start(options = {}) {
   if (projector) args.push("--mmproj", projector);
   settings.mmproj = projector ? path.basename(projector) : "";
   settings.vision = Boolean(projector);
-  if (!settings.mmap) args.push("--no-mmap");
   if (settings.mlock) args.push("--mlock");
 
   const env = portableEnv({
@@ -834,7 +832,7 @@ async function chatStream(req, res, body) {
   if (wantThinking && state.settings?.supportsThinking === false) {
     messages.unshift({
       role: "system",
-      content: "Think through the problem briefly, inside  thinking…</think> tags, then write only your final answer after </think>. Never repeat the same sentence or re-derive an answer you already have.",
+      content: "Think through the problem privately inside <think>...</think> tags. Then write only the final answer after </think>. Never repeat these instructions, and never show the reasoning in the final answer.",
     });
   }
 
@@ -855,7 +853,10 @@ async function chatStream(req, res, body) {
     cache_prompt: true,
     // Only force the template flag when the model actually declares it; sending
     // unknown kwargs to non-reasoning templates is ignored but noisy.
-    ...(state.settings?.supportsThinking === false ? {} : { chat_template_kwargs: { enable_thinking: body.enableThinking !== false } }),
+    ...(state.settings?.supportsThinking === false ? {} : { chat_template_kwargs: { enable_thinking: body.enableThinking === true } }),
+    ...(body.enableThinking === true
+      ? { reasoning_budget_tokens: -1 }
+      : { reasoning_budget_tokens: 0, reasoning_effort: "none" }),
   };
   // Cap the reply to the space left in the context window: an uncapped (-1)
   // generation is what produced "exceeds the available context size" and

@@ -4627,3 +4627,12 @@ button, a, select, input, textarea, .nav-item, .m3-btn, .chat-composer-deepthink
   background-color: var(--md-sys-color-surface-variant);
   color: var(--md-sys-color-on-surface);
 }
+
+/* Line-by-line numbered replies keep one number per line and stay readable. */
+.chat-bubble .chat-line {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-height: 1.2em;
+  line-height: 1.55;
+}

@@ -260,6 +260,14 @@ function buildArgs(options, modelPath, outputPath) {
   args.push("--steps", String(Math.max(1, Number(options.steps) || 20)));
   args.push("--cfg-scale", String(Number.isFinite(Number(options.cfg_scale)) ? Number(options.cfg_scale) : 6));
   args.push("--sampling-method", String(options.sampler || "euler"));
+  // Extra sd.cpp options: scheduler, CLIP skip, distilled guidance.
+  if (options.scheduler && options.scheduler !== "auto") {
+    args.push("--scheduler", String(options.scheduler));
+  }
+  if (Number(options.clip_skip) > 1) args.push("--clip-skip", String(Math.trunc(Number(options.clip_skip))));
+  if (Number(options.guidance) > 0) args.push("--guidance", String(Number(options.guidance)));
+  // `<lora:name:weight>` tags in the prompt resolve from this folder.
+  args.push("--lora-model-dir", DIRS.loraImageModels);
   const seed = Number(options.seed);
   args.push("-s", String(Number.isFinite(seed) ? Math.trunc(seed) : -1));
   args.push("--vae-tiling");
