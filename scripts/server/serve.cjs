@@ -341,6 +341,15 @@ let currentSettings = {
   scheduler: "auto",
   clipSkip: 1,
   guidance: null,
+  rng: null,
+  samplerRng: null,
+  prediction: null,
+  loraApplyMode: null,
+  eta: null,
+  flowShift: null,
+  imgCfgScale: null,
+  controlStrength: null,
+  moeBoundary: null,
   threads:  8,
   useGpu:   true,
   backendType: "auto",
@@ -377,6 +386,15 @@ const BACKEND_RESTART_SETTING_KEYS = [
   "scheduler",
   "clipSkip",
   "guidance",
+  "rng",
+  "samplerRng",
+  "prediction",
+  "loraApplyMode",
+  "eta",
+  "flowShift",
+  "imgCfgScale",
+  "controlStrength",
+  "moeBoundary",
   "threads",
   "useGpu",
   "backendType",
@@ -407,7 +425,7 @@ function normalizeBackendSettingValue(key, value) {
   if (value === undefined || value === null || value === "") return value === "" ? null : value;
   if (key === "model") return path.resolve(String(value));
   if (["steps", "threads", "width", "height", "vaeTileSize"].includes(key)) return parseInt(value);
-  if (["cfgScale", "vaeTileOverlap"].includes(key)) return Math.round(parseFloat(value) * 1000) / 1000;
+  if (["cfgScale", "vaeTileOverlap", "eta", "flowShift", "imgCfgScale", "controlStrength", "moeBoundary"].includes(key)) return Math.round(parseFloat(value) * 1000) / 1000;
   if (["useGpu", "vaeTiling", "vaeOnCpu", "flashAttn", "diffusionModel", "offloadToCpu", "eagerLoad", "batchedCfg"].includes(key)) return Boolean(value);
   return String(value);
 }
@@ -4649,6 +4667,23 @@ async function startBackend(settings = {}) {
     if (Number(currentSettings.guidance) > 0) {
       args.push("--guidance", String(Number(currentSettings.guidance)));
     }
+    // Extra sd.cpp selectors. Empty = model default.
+    if (currentSettings.rng) args.push("--rng", String(currentSettings.rng));
+    if (currentSettings.samplerRng) args.push("--sampler-rng", String(currentSettings.samplerRng));
+    if (currentSettings.prediction) args.push("--prediction", String(currentSettings.prediction));
+    if (currentSettings.loraApplyMode) args.push("--lora-apply-mode", String(currentSettings.loraApplyMode));
+    const extraNumFlags = [
+      ["--eta", currentSettings.eta],
+      ["--flow-shift", currentSettings.flowShift],
+      ["--img-cfg-scale", currentSettings.imgCfgScale],
+      ["--control-strength", currentSettings.controlStrength],
+      ["--moe-boundary", currentSettings.moeBoundary],
+    ];
+    for (const [flagName, value] of extraNumFlags) {
+      if (value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value))) {
+        args.push(flagName, String(Number(value)));
+      }
+    }
     // Multi-file pipelines load the main file as a standalone diffusion model;
     // a single-file checkpoint loads through --model instead.
     if (currentSettings.diffusionModel) {
@@ -4661,24 +4696,29 @@ async function startBackend(settings = {}) {
       if (supportsFlags) {
         args.push("--backend", "cpu", "--params-backend", "cpu");
       }
-      args.push("--rng", "cpu", "--sampler-rng", "cpu");
+      if (!currentSettings.rng) args.push("--rng", "cpu");
+      if (!currentSettings.samplerRng) args.push("--sampler-rng", "cpu");
   } else if (requestedBackend === "vulkan") {
     if (supportsFlags) {
       args.push("--backend", selectedVulkanBackend, "--params-backend", selectedVulkanBackend);
     }
-    args.push("--rng", "cpu", "--sampler-rng", "cpu");
+    if (!currentSettings.rng) args.push("--rng", "cpu");
+    if (!currentSettings.samplerRng) args.push("--sampler-rng", "cpu");
   } else if (requestedBackend === "cuda") {
     if (supportsFlags) {
       args.push("--backend", "cuda0", "--params-backend", "cuda0");
     }
-    args.push("--rng", "cuda", "--sampler-rng", "cuda");
+    if (!currentSettings.rng) args.push("--rng", "cuda");
+    if (!currentSettings.samplerRng) args.push("--sampler-rng", "cuda");
   } else if (requestedBackend === "rocm") {
     if (supportsFlags) {
       args.push("--backend", "rocm0", "--params-backend", "rocm0");
     }
-    args.push("--rng", "cpu", "--sampler-rng", "cpu");
+    if (!currentSettings.rng) args.push("--rng", "cpu");
+    if (!currentSettings.samplerRng) args.push("--sampler-rng", "cpu");
   } else if (requestedBackend === "metal") {
-    args.push("--rng", "cpu", "--sampler-rng", "cpu");
+    if (!currentSettings.rng) args.push("--rng", "cpu");
+    if (!currentSettings.samplerRng) args.push("--sampler-rng", "cpu");
   }
 
   }
@@ -7718,6 +7758,23 @@ async function getLlmfitRecommendations(useCase = "chat", limit = 10) {
     if (body.guidance !== undefined) {
       const guidance = parseFloat(body.guidance);
       newSettings.guidance = Number.isFinite(guidance) && guidance > 0 ? guidance : null;
+    }
+    if (body.rng !== undefined) newSettings.rng = body.rng ? String(body.rng) : null;
+    if (body.sampler_rng !== undefined) newSettings.samplerRng = body.sampler_rng ? String(body.sampler_rng) : null;
+    if (body.prediction !== undefined) newSettings.prediction = body.prediction ? String(body.prediction) : null;
+    if (body.lora_apply_mode !== undefined) newSettings.loraApplyMode = body.lora_apply_mode ? String(body.lora_apply_mode) : null;
+    const EXTRA_NUM_FIELDS = [
+      ["eta", "eta"],
+      ["flow_shift", "flowShift"],
+      ["img_cfg_scale", "imgCfgScale"],
+      ["control_strength", "controlStrength"],
+      ["moe_boundary", "moeBoundary"],
+    ];
+    for (const [bodyKey, settingKey] of EXTRA_NUM_FIELDS) {
+      if (body[bodyKey] !== undefined) {
+        const num = parseFloat(body[bodyKey]);
+        newSettings[settingKey] = body[bodyKey] !== null && body[bodyKey] !== "" && Number.isFinite(num) ? num : null;
+      }
     }
     if (body.threads)  newSettings.threads  = parseInt(body.threads);
     if (body.width)    newSettings.width    = parseInt(body.width);

@@ -335,6 +335,15 @@ export async function startServer(modelPath, constraints) {
         scheduler: constraints.scheduler || "auto",
         clipSkip: constraints.clipSkip || 1,
         guidance: constraints.guidance || null,
+        rng: constraints.rng || null,
+        sampler_rng: constraints.samplerRng || null,
+        prediction: constraints.prediction || null,
+        lora_apply_mode: constraints.loraApplyMode || null,
+        eta: constraints.eta ?? null,
+        flow_shift: constraints.flowShift ?? null,
+        img_cfg_scale: constraints.imgCfgScale ?? null,
+        control_strength: constraints.controlStrength ?? null,
+        moe_boundary: constraints.moeBoundary ?? null,
         threads:  constraints.threads  || 8,
         use_gpu:  constraints.useGpu !== false,
         backend_type: backendType,
@@ -1387,7 +1396,7 @@ export async function listOpenVinoModels() {
 // Generate image (T2I / I2I)
 // Handles API calls to sd-server. If the server is unreachable or returns an error,
 // we surface that error to the UI instead of silently returning a fake placeholder.
-export async function generateImage(prompt, negativePrompt, constraints, activeModelName, inputImageBase64, onProgress, signal) {
+export async function generateImage(prompt, negativePrompt, constraints, activeModelName, inputImageBase64, onProgress, signal, maskImageBase64) {
   console.log("Initiating image generation:", { prompt, negativePrompt, constraints, activeModelName });
   const startTime = Date.now();
 
@@ -1484,6 +1493,7 @@ export async function generateImage(prompt, negativePrompt, constraints, activeM
       height:             payload.height,
       sampler_name:       payload.sampler || "euler_a",
       sample_method:      payload.sampler || "euler_a",
+      ...(maskImageBase64 ? { mask: String(maskImageBase64).replace(/^data:[^;]+;base64,/, "") } : {}),
       ...(payload.scheduler ? { scheduler: payload.scheduler } : {}),
       ...(payload.clip_skip > 1 ? { clip_skip: payload.clip_skip } : {}),
       ...(payload.guidance > 0 ? { guidance: payload.guidance } : {}),

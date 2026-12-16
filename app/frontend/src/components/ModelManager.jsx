@@ -3,8 +3,9 @@ import {
   RefreshCw, Image as ImageIcon, Layers, Play, Square, Database,
   AlertTriangle, Loader2, CheckCircle, CheckCircle2, HardDrive, File as FileIcon,
   Film, Mic, Volume2, MessagesSquare, Download, Upload,
-  Trash2, Info, Cpu, Search, Globe, ChevronDown,
+  Trash2, Info, Cpu, Search, Globe, ChevronDown, Sliders,
 } from "lucide-react";
+import SdCppSelectors from "./SdCppSelectors";
 import {
   startServer, stopServer, getBackendStatus,
   getVideoStatus, listVideoModels, downloadVideoModel, importVideoModel, deleteVideoModel,
@@ -1241,6 +1242,14 @@ function ModelManager(props) {
                 </div>
               </div>
             )}
+          </div>
+
+          <div className="m3-card">
+            <div className="m3-card-title"><Sliders size={18} /> sd.cpp options</div>
+            <div style={{ ...muted, marginBottom: 10 }}>
+              These options are shared with the Image Generator. Load the model again after a change.
+            </div>
+            <SdCppSelectors constraints={constraints} setConstraints={setConstraints} disabled={loading} />
           </div>
 
           <div className="m3-card">

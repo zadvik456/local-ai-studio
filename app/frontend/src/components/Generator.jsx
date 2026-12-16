@@ -1,5 +1,6 @@
 import React, { memo, useState, useRef, useCallback, useEffect } from "react";
-import { AlertTriangle, Sparkles, Download, Copy, RefreshCw, Check, Sliders, Trash2, ImagePlus, Search, Globe, X, Maximize2 } from "lucide-react";
+import { AlertTriangle, Sparkles, Download, Copy, RefreshCw, Check, Sliders, Trash2, ImagePlus, Search, Globe, X, Maximize2, Brush, Eraser, Undo2, Upload } from "lucide-react";
+import SdCppSelectors from "./SdCppSelectors";
 import {
   generateImage,
   startServer,
@@ -22,19 +23,6 @@ import {
 } from "../services/api";
 import WebScraperViewer from "./WebScraperViewer";
 
-// Every sampling method and scheduler the installed sd.cpp binary accepts
-// (`sd-server --help`). The list is sent to the backend as-is.
-const SD_SAMPLERS = [
-  "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2",
-  "ipndm", "ipndm_v", "lcm", "ddim_trailing", "tcd", "res_multistep", "res_2s",
-  "er_sde", "euler_cfg_pp", "euler_a_cfg_pp", "euler_ge", "dpm++2m_sde",
-  "dpm++2m_sde_bt", "lms",
-];
-const SD_SCHEDULERS = [
-  "auto", "discrete", "karras", "exponential", "ays", "gits", "sgm_uniform",
-  "simple", "smoothstep", "kl_optimal", "lcm", "bong_tangent", "ltx2",
-  "logit_normal", "flux2", "flux", "beta", "llada_image",
-];
 
 const GalleryItem = memo(({ img, idx, isSelected, onClick }) => {
   const handleClick = (e) => {
@@ -114,6 +102,19 @@ function Generator({
   const [selectedGalleryIndexes, setSelectedGalleryIndexes] = useState([]);
   const [baseImage, setBaseImage] = useState(null);
   const [addPrompt, setAddPrompt] = useState("");
+  const [mainTab, setMainTab] = useState("generate");
+  const [editorPrompt, setEditorPrompt] = useState("");
+  const [editorTool, setEditorTool] = useState("brush");
+  const [brushSize, setBrushSize] = useState(24);
+  const [editorNotice, setEditorNotice] = useState(null);
+  const [editorHistoryLen, setEditorHistoryLen] = useState(0);
+  const editorDisplayRef = useRef(null);
+  const editorMaskRef = useRef(null);
+  const editorOverlayRef = useRef(null);
+  const editorImgRef = useRef(null);
+  const editorDrawingRef = useRef(false);
+  const editorLastPointRef = useRef(null);
+  const editorHistoryRef = useRef([]);
   const updateConstraint = (patch) => setConstraints((prev) => ({ ...prev, ...patch }));
   const [webSampleMode, setWebSampleMode] = useState(false);
   const [webSampleImage, setWebSampleImage] = useState(null);
@@ -233,12 +234,25 @@ function Generator({
       return;
     }
     const reader = new FileReader();
-    reader.onload = () => setBaseImage(reader.result);
+    reader.onload = () => { setBaseImage(reader.result); setEditorNotice(null); };
     reader.onerror = () => setErrorMsg("Could not read the selected image file.");
     reader.readAsDataURL(file);
   };
 
-  const handleClearBaseImage = () => setBaseImage(null);
+  const handleClearBaseImage = () => { setBaseImage(null); setEditorNotice(null); };
+
+  // Load the last generated image into the Editor tab.
+  const handleUseLastImage = async () => {
+    if (!outputImage || isGenerating) return;
+    try {
+      const dataUrl = outputImage.startsWith("data:") ? outputImage : await imageUrlToDataUrl(outputImage);
+      setBaseImage(dataUrl);
+      setEditorNotice(null);
+      setMainTab("editor");
+    } catch (err) {
+      setEditorNotice(err.message || "Could not load the last generated image.");
+    }
+  };
 
   // Trigger main image generation process
   // ── Internet Reference: fetch web image and wait for user choice ──
@@ -425,7 +439,7 @@ function Generator({
       fetchWebReference();
       return;
     }
-    doGenerate(baseImage);
+    doGenerate(null);
   };
 
   // "Add to last image": use the image on the right as the img2img base and
@@ -457,7 +471,8 @@ function Generator({
   };
 
   // ── Core generation logic (extracted from the old handleGenerate) ──
-  const doGenerate = async (initImage, promptText = prompt) => {
+  const doGenerate = async (initImage, promptText = prompt, options = {}) => {
+    const maskDataUrl = options.maskDataUrl || null;
     // LoRA choices travel in the prompt as <lora:name:weight> tags.
     const finalPrompt = buildLoraPrompt(promptText, constraints.loras);
     // Auto-resize dimensions to supported values for the active backend
@@ -505,6 +520,7 @@ function Generator({
             (requestedBackend !== "openvino-npu" && (parseInt(settings.clipSkip) || 1) !== (parseInt(constraints.clipSkip) || 1)) ||
             (requestedBackend !== "openvino-npu" && (parseFloat(settings.guidance) || 0) !== (parseFloat(constraints.guidance) || 0)) ||
             (requestedBackend !== "openvino-npu" && parseInt(settings.threads) !== parseInt(constraints.threads)) ||
+            (requestedBackend !== "openvino-npu" && ["rng", "samplerRng", "prediction", "loraApplyMode", "eta", "flowShift", "imgCfgScale", "controlStrength", "moeBoundary"].some((k) => String(settings[k] ?? "") !== String(constraints[k] ?? ""))) ||
             Boolean(settings.useGpu) !== (constraints.useGpu !== false) ||
             parseInt(settings.width || 512) !== parseInt(constraints.width || 512) ||
             parseInt(settings.height || 512) !== parseInt(constraints.height || 512) ||
@@ -576,7 +592,7 @@ function Generator({
     setIsCpuFallback(false);
     setIsDecoding(false);
     setGenDuration(null);
-    setOutputImage(null);
+    if (!options.editor) setOutputImage(null);
 
     // Calculate dynamic step estimation times
     // CPU takes ~35s per step at 512px, ~140s at 1024px. GPU is ~0.04x of CPU time.
@@ -751,7 +767,8 @@ function Generator({
         activeModel,
         initImage,
         (prog) => setGenerationProgress((prev) => Math.max(prev, prog)),
-        abortControllerRef.current.signal
+        abortControllerRef.current.signal,
+        maskDataUrl
       );
 
       if (timerRef.current) clearInterval(timerRef.current);
@@ -770,7 +787,7 @@ function Generator({
         height: constraints.height,
         sampler: constraints.sampler,
         model: activeModel,
-        mode: initImage ? "img2img" : "txt2img",
+        mode: maskDataUrl ? "inpaint" : initImage ? "img2img" : "txt2img",
         webSample: initImage && webSampleMode ? true : false,
         denoisingStrength: initImage ? constraints.denoisingStrength : null,
         duration_sec: result.duration_sec,
@@ -800,17 +817,212 @@ function Generator({
       };
 
       setGeneratedImages((prev) => [historyItem, ...prev]);
+      return savedUrl;
     } catch (e) {
       if (e.name === "AbortError") {
         console.log("Generation request was aborted by the user");
       } else {
         console.error("Generation failed:", e);
         setErrorMsg(e.message || "Generation failed. Please try again.");
+        if (options.editor) setEditorNotice(e.message || "Edit failed. Please try again.");
       }
       if (timerRef.current) clearInterval(timerRef.current);
+      return null;
     } finally {
       setIsGenerating(false);
       abortControllerRef.current = null;
+    }
+  };
+
+  // ── Editor: brush mask, eraser, undo, clear, and inpaint edit ──
+  const drawEditorOverlay = useCallback(() => {
+    const disp = editorDisplayRef.current;
+    const mask = editorMaskRef.current;
+    const img = editorImgRef.current;
+    const overlay = editorOverlayRef.current;
+    if (!disp || !mask || !img) return;
+    const ctx = disp.getContext("2d");
+    ctx.clearRect(0, 0, disp.width, disp.height);
+    ctx.drawImage(img, 0, 0, disp.width, disp.height);
+    if (!overlay) return;
+    overlay.width = mask.width;
+    overlay.height = mask.height;
+    const octx = overlay.getContext("2d");
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+    octx.drawImage(mask, 0, 0);
+    octx.globalCompositeOperation = "source-in";
+    octx.fillStyle = "rgb(255, 59, 92)";
+    octx.fillRect(0, 0, overlay.width, overlay.height);
+    octx.globalCompositeOperation = "source-over";
+    ctx.save();
+    ctx.globalAlpha = 0.45;
+    ctx.drawImage(overlay, 0, 0, disp.width, disp.height);
+    ctx.restore();
+  }, []);
+
+  useEffect(() => {
+    if (!baseImage) {
+      editorImgRef.current = null;
+      editorHistoryRef.current = [];
+      setEditorHistoryLen(0);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      editorImgRef.current = img;
+      const display = editorDisplayRef.current;
+      const mask = editorMaskRef.current;
+      if (!display || !mask) return;
+      const w = img.naturalWidth || 512;
+      const h = img.naturalHeight || 512;
+      display.width = w;
+      display.height = h;
+      mask.width = w;
+      mask.height = h;
+      const mctx = mask.getContext("2d", { willReadFrequently: true });
+      mctx.clearRect(0, 0, w, h);
+      editorHistoryRef.current = [];
+      setEditorHistoryLen(0);
+      drawEditorOverlay();
+    };
+    img.onerror = () => setEditorNotice("Could not load this image in the editor.");
+    img.src = baseImage;
+  }, [baseImage, drawEditorOverlay]);
+
+  const editorPos = (e) => {
+    const canvas = editorDisplayRef.current;
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) * (canvas.width / (rect.width || 1)),
+      y: (e.clientY - rect.top) * (canvas.height / (rect.height || 1)),
+    };
+  };
+
+  const paintEditorLine = (from, to) => {
+    const mask = editorMaskRef.current;
+    if (!mask) return;
+    const ctx = mask.getContext("2d");
+    const erase = editorTool === "eraser";
+    ctx.save();
+    ctx.globalCompositeOperation = erase ? "destination-out" : "source-over";
+    ctx.strokeStyle = "#fff";
+    ctx.fillStyle = "#fff";
+    ctx.lineWidth = brushSize;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    if (from) {
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(to.x, to.y, brushSize / 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  };
+
+  const pushEditorHistory = () => {
+    const mask = editorMaskRef.current;
+    if (!mask || !mask.width) return;
+    const snap = mask.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, mask.width, mask.height);
+    const next = [...editorHistoryRef.current, snap];
+    if (next.length > 25) next.shift();
+    editorHistoryRef.current = next;
+    setEditorHistoryLen(next.length);
+  };
+
+  const handleEditorPointerDown = (e) => {
+    if (!baseImage || isGenerating || (e.button !== undefined && e.button > 0)) return;
+    e.preventDefault();
+    const canvas = editorDisplayRef.current;
+    try { canvas.setPointerCapture?.(e.pointerId); } catch (_) {}
+    pushEditorHistory();
+    editorLastPointRef.current = null;
+    const p = editorPos(e);
+    paintEditorLine(null, p);
+    editorLastPointRef.current = p;
+    editorDrawingRef.current = true;
+    drawEditorOverlay();
+  };
+
+  const handleEditorPointerMove = (e) => {
+    if (!editorDrawingRef.current) return;
+    e.preventDefault();
+    const p = editorPos(e);
+    paintEditorLine(editorLastPointRef.current, p);
+    editorLastPointRef.current = p;
+    drawEditorOverlay();
+  };
+
+  const handleEditorPointerUp = (e) => {
+    if (!editorDrawingRef.current) return;
+    editorDrawingRef.current = false;
+    editorLastPointRef.current = null;
+    try { editorDisplayRef.current?.releasePointerCapture?.(e.pointerId); } catch (_) {}
+  };
+
+  const handleEditorUndo = () => {
+    const hist = editorHistoryRef.current;
+    if (hist.length === 0) return;
+    const prev = hist[hist.length - 1];
+    editorHistoryRef.current = hist.slice(0, -1);
+    setEditorHistoryLen(editorHistoryRef.current.length);
+    const mask = editorMaskRef.current;
+    if (mask) mask.getContext("2d").putImageData(prev, 0, 0);
+    drawEditorOverlay();
+  };
+
+  const handleEditorClearMask = () => {
+    const mask = editorMaskRef.current;
+    if (!mask || !mask.width) return;
+    pushEditorHistory();
+    const ctx = mask.getContext("2d");
+    ctx.clearRect(0, 0, mask.width, mask.height);
+    drawEditorOverlay();
+  };
+
+  const editorHasPaint = () => {
+    const mask = editorMaskRef.current;
+    if (!mask || !mask.width) return false;
+    const data = mask.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, mask.width, mask.height).data;
+    for (let i = 3; i < data.length; i += 16) {
+      if (data[i] > 16) return true;
+    }
+    return false;
+  };
+
+  const handleEditorEdit = async () => {
+    if (!baseImage || !String(editorPrompt || "").trim() || isGenerating || !activeModel) return;
+    if (constraints.backendType === "openvino-npu") {
+      setEditorNotice("Image editing is not supported on the OpenVINO NPU backend.");
+      return;
+    }
+    if (!editorHasPaint()) {
+      setEditorNotice("Paint the area you want to change with the brush first.");
+      return;
+    }
+    setEditorNotice(null);
+    setErrorMsg(null);
+    try {
+      const imgData = baseImage.startsWith("data:") ? baseImage : await imageUrlToDataUrl(baseImage);
+      const srcMask = editorMaskRef.current;
+      const bwMask = document.createElement("canvas");
+      bwMask.width = srcMask.width;
+      bwMask.height = srcMask.height;
+      const bwCtx = bwMask.getContext("2d");
+      bwCtx.fillStyle = "#000";
+      bwCtx.fillRect(0, 0, bwMask.width, bwMask.height);
+      bwCtx.drawImage(srcMask, 0, 0);
+      const maskData = bwMask.toDataURL("image/png");
+      const savedUrl = await doGenerate(imgData, editorPrompt, { maskDataUrl: maskData, editor: true });
+      if (savedUrl) {
+        setBaseImage(savedUrl);
+        setEditorNotice(null);
+      }
+    } catch (err) {
+      setEditorNotice(err.message || "Edit failed. Please try again.");
     }
   };
 
@@ -1019,7 +1231,26 @@ await startServer(activeModel, constraints);
         )}
       </div>
 
-      <div className="generator-layout">
+      <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+        <button
+          className={`m3-btn ${mainTab === "generate" ? "m3-btn-filled" : "m3-btn-outlined"}`}
+          style={{ height: 38 }}
+          onClick={() => setMainTab("generate")}
+        >
+          <Sparkles size={15} />
+          <span>Generation Workspace</span>
+        </button>
+        <button
+          className={`m3-btn ${mainTab === "editor" ? "m3-btn-filled" : "m3-btn-outlined"}`}
+          style={{ height: 38 }}
+          onClick={() => setMainTab("editor")}
+        >
+          <Brush size={15} />
+          <span>Editor</span>
+        </button>
+      </div>
+
+      <div className="generator-layout" style={{ display: mainTab === "editor" ? "none" : undefined }}>
         {/* Left Side: Parameters & Input */}
         <div>
           <div className="m3-card">
@@ -1095,64 +1326,6 @@ await startServer(activeModel, constraints);
                 )}
               </div>
 
-              {constraints.backendType !== "openvino-npu" && (
-                <div className="m3-text-field">
-                  <label className="m3-text-field-label">Base Image (Optional)</label>
-                  {baseImage ? (
-                    <div style={{ display: "flex", gap: "12px", alignItems: "center", padding: "12px", background: "var(--md-sys-color-surface-variant)", borderRadius: "var(--md-shape-corner-medium)", border: "1px solid var(--md-sys-color-outline-variant)" }}>
-                      <img src={baseImage} alt="Base" style={{ width: "64px", height: "64px", objectFit: "cover", borderRadius: "8px", flexShrink: 0 }} />
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, fontSize: "0.85rem" }}>Base image ready</div>
-                        <div style={{ fontSize: "0.75rem", color: "var(--md-sys-color-outline)" }}>
-                          The AI will redraw this image guided by your prompt.
-                        </div>
-                      </div>
-                      <button type="button" className="m3-btn m3-btn-error" style={{ height: "34px", flexShrink: 0 }} onClick={handleClearBaseImage} disabled={isGenerating}>
-                        <Trash2 size={14} />
-                        <span>Remove</span>
-                      </button>
-                    </div>
-                  ) : (
-                    <label className="import-box" style={{ margin: 0, padding: "16px", cursor: isGenerating ? "not-allowed" : "pointer" }}>
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        style={{ display: "none" }}
-                        onChange={handleBaseImageSelect}
-                        disabled={isGenerating}
-                      />
-                      <ImagePlus className="import-icon" />
-                      <span style={{ fontWeight: 600 }}>Upload a base image</span>
-                      <span style={{ fontSize: "0.75rem", color: "var(--md-sys-color-outline)", textAlign: "center" }}>
-                        Optional. Generate a new image based on one of your own.
-                      </span>
-                    </label>
-                  )}
-
-                  {(baseImage || webSampleImage) && (
-                    <div style={{ marginTop: "12px" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8rem", marginBottom: "4px" }}>
-                        <span>Transformation strength</span>
-                        <span>{constraints.denoisingStrength.toFixed(2)}</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="0.1"
-                        max="1"
-                        step="0.05"
-                        value={constraints.denoisingStrength}
-                        onChange={(e) => setConstraints((prev) => ({ ...prev, denoisingStrength: parseFloat(e.target.value) }))}
-                        disabled={isGenerating}
-                        style={{ width: "100%" }}
-                      />
-                      <div style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)", marginTop: "2px" }}>
-                        Lower = closer to your reference; higher = more creative freedom. 0.7 is a good start.
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
               {/* Configuration Status Chips (Material 3 style) */}
               <div className="m3-text-field">
                 <label className="m3-text-field-label">Active Image Constraints</label>
@@ -1175,55 +1348,7 @@ await startServer(activeModel, constraints);
                 </div>
               </div>
 
-              {/* sd.cpp sampling options + LoRA multi-select */}
-              <div className="m3-text-field">
-                <label className="m3-text-field-label">Sampling Options (sd.cpp)</label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-                  <div>
-                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>Sampler</span>
-                    <select
-                      className="m3-input"
-                      value={constraints.sampler || "euler_a"}
-                      onChange={(e) => updateConstraint({ sampler: e.target.value })}
-                      disabled={isGenerating}
-                    >
-                      {SD_SAMPLERS.map((s) => <option key={s} value={s}>{s}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>Scheduler</span>
-                    <select
-                      className="m3-input"
-                      value={constraints.scheduler || "auto"}
-                      onChange={(e) => updateConstraint({ scheduler: e.target.value })}
-                      disabled={isGenerating}
-                    >
-                      {SD_SCHEDULERS.map((s) => <option key={s} value={s}>{s}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>CLIP skip</span>
-                    <input
-                      type="number" className="m3-input" min={1} max={12}
-                      value={constraints.clipSkip ?? 1}
-                      onChange={(e) => updateConstraint({ clipSkip: Math.max(1, parseInt(e.target.value) || 1) })}
-                      disabled={isGenerating}
-                    />
-                  </div>
-                  <div>
-                    <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>Guidance (flow models)</span>
-                    <input
-                      type="number" className="m3-input" min={0} max={30} step={0.5}
-                      value={constraints.guidance ?? 0}
-                      onChange={(e) => updateConstraint({ guidance: Math.max(0, parseFloat(e.target.value) || 0) })}
-                      disabled={isGenerating}
-                    />
-                  </div>
-                </div>
-                <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>
-                  Auto scheduler and guidance 0 leave the model defaults alone.
-                </span>
-              </div>
+              <SdCppSelectors constraints={constraints} setConstraints={setConstraints} disabled={isGenerating} />
 
               {/* Generate Trigger Button */}
               <button
@@ -1233,40 +1358,9 @@ await startServer(activeModel, constraints);
                 disabled={isGenerating || isWebSampling || webSamplePending || !String(prompt || "").trim() || !activeModel}
               >
                 <Sparkles size={18} />
-                <span>{!activeModel ? "Select Model to Generate" : webSampleMode ? "Search Web for Reference" : baseImage ? "Generate from Base Image" : "Generate Local Image"}</span>
+                <span>{!activeModel ? "Select Model to Generate" : webSampleMode ? "Search Web for Reference" : "Generate Local Image"}</span>
               </button>
 
-              {/* Add something to the last generated image */}
-              <div className="m3-text-field">
-                <label className="m3-text-field-label">Add to Last Image</label>
-                <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                  <input
-                    className="m3-input"
-                    style={{ flex: 1 }}
-                    value={addPrompt}
-                    onChange={(e) => setAddPrompt(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") handleAddToImage(); }}
-                    placeholder="e.g. 'add a red pen on the desk'"
-                    disabled={isGenerating || !outputImage}
-                  />
-                  <button
-                    type="button"
-                    className="m3-btn m3-btn-outlined"
-                    style={{ height: "40px", flexShrink: 0 }}
-                    onClick={handleAddToImage}
-                    disabled={isGenerating || !outputImage || !String(addPrompt || "").trim()}
-                    title={outputImage ? "Edit the image on the right with this prompt" : "Generate an image first"}
-                  >
-                    <ImagePlus size={14} />
-                    <span>Add</span>
-                  </button>
-                </div>
-                <span style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)" }}>
-                  {outputImage
-                    ? "Uses the image on the right as the base. Lower denoising strength keeps more of it."
-                    : "Generate an image first, then add something to it here."}
-                </span>
-              </div>
             </div>
           </div>
         </div>
@@ -1716,6 +1810,219 @@ await startServer(activeModel, constraints);
                   <span style={{ fontSize: "0.75rem" }}>No limits, no filters, anything goes</span>
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* ── Editor Tab ── */}
+      <div style={{ display: mainTab === "editor" ? "flex" : "none", flexDirection: "column", gap: "12px" }}>
+        <div className="m3-card" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <h3 className="m3-card-title" style={{ margin: 0 }}>
+              <Brush size={18} style={{ color: "var(--md-sys-color-primary)" }} />
+              Editor
+            </h3>
+            <div style={{ marginLeft: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="m3-btn m3-btn-outlined"
+                style={{ height: 36 }}
+                onClick={handleUseLastImage}
+                disabled={isGenerating || !outputImage}
+                title={outputImage ? "Use the last generated image" : "Generate an image first"}
+              >
+                <ImagePlus size={14} />
+                <span>Use Last Image</span>
+              </button>
+              <label
+                className="m3-btn m3-btn-outlined"
+                style={{ height: 36, cursor: isGenerating ? "not-allowed" : "pointer" }}
+              >
+                <Upload size={14} />
+                <span>Upload Reference</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  style={{ display: "none" }}
+                  onChange={handleBaseImageSelect}
+                  disabled={isGenerating}
+                />
+              </label>
+              {baseImage && (
+                <button
+                  type="button"
+                  className="m3-btn m3-btn-error"
+                  style={{ height: 36 }}
+                  onClick={handleClearBaseImage}
+                  disabled={isGenerating}
+                >
+                  <Trash2 size={14} />
+                  <span>Remove</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{
+            position: "relative", width: "100%", minHeight: 300, background: "#0d0d10",
+            borderRadius: 12, border: "1px solid var(--md-sys-color-outline-variant)",
+            display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden",
+          }}>
+            <canvas ref={editorMaskRef} style={{ display: "none" }} />
+            <canvas ref={editorOverlayRef} style={{ display: "none" }} />
+            {baseImage ? (
+              <canvas
+                ref={editorDisplayRef}
+                onPointerDown={handleEditorPointerDown}
+                onPointerMove={handleEditorPointerMove}
+                onPointerUp={handleEditorPointerUp}
+                onPointerCancel={handleEditorPointerUp}
+                style={{
+                  maxWidth: "100%", maxHeight: "56vh", display: "block",
+                  touchAction: "none", cursor: isGenerating ? "not-allowed" : "crosshair",
+                }}
+              />
+            ) : (
+              <div style={{ textAlign: "center", opacity: 0.65, padding: 24 }}>
+                <ImagePlus size={34} />
+                <p style={{ margin: "8px 0 0", fontSize: "0.88rem" }}>
+                  Click <strong>Use Last Image</strong> or <strong>Upload Reference</strong> to start.
+                </p>
+                <p style={{ margin: "4px 0 0", fontSize: "0.76rem" }}>
+                  Then paint the object you want to change with the brush.
+                </p>
+              </div>
+            )}
+            {isGenerating && baseImage && (
+              <div style={{
+                position: "absolute", inset: 0, background: "rgba(0,0,0,0.68)",
+                display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10,
+              }}>
+                <div className="progress-spinner"></div>
+                <div style={{ fontWeight: 700, fontSize: "0.95rem" }}>Editing Selected Area...</div>
+                <div style={{ width: "min(300px, 80%)" }}>
+                  <div className="progress-bar-container" style={{ margin: 0 }}>
+                    <div className="progress-bar-fill" style={{ width: `${generationProgress}%` }} />
+                  </div>
+                </div>
+                <div style={{ fontSize: "0.8rem", opacity: 0.85 }}>
+                  Step {currentStep} / {constraints.steps} · {generationProgress}%
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className={`m3-btn ${editorTool === "brush" ? "m3-btn-filled" : "m3-btn-outlined"}`}
+              style={{ height: 36 }}
+              onClick={() => setEditorTool("brush")}
+              disabled={!baseImage || isGenerating}
+            >
+              <Brush size={14} />
+              <span>Brush</span>
+            </button>
+            <button
+              type="button"
+              className={`m3-btn ${editorTool === "eraser" ? "m3-btn-filled" : "m3-btn-outlined"}`}
+              style={{ height: 36 }}
+              onClick={() => setEditorTool("eraser")}
+              disabled={!baseImage || isGenerating}
+            >
+              <Eraser size={14} />
+              <span>Eraser</span>
+            </button>
+            <button
+              type="button"
+              className="m3-btn m3-btn-outlined"
+              style={{ height: 36 }}
+              onClick={handleEditorUndo}
+              disabled={!baseImage || isGenerating || editorHistoryLen === 0}
+            >
+              <Undo2 size={14} />
+              <span>Undo</span>
+            </button>
+            <button
+              type="button"
+              className="m3-btn m3-btn-outlined"
+              style={{ height: 36 }}
+              onClick={handleEditorClearMask}
+              disabled={!baseImage || isGenerating}
+            >
+              <Trash2 size={14} />
+              <span>Clear</span>
+            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+              <span style={{ fontSize: "0.75rem", opacity: 0.7 }}>Brush size</span>
+              <input
+                type="range"
+                min={6}
+                max={90}
+                value={brushSize}
+                onChange={(e) => setBrushSize(Number(e.target.value))}
+                disabled={!baseImage || isGenerating}
+              />
+              <span style={{ fontSize: "0.75rem", width: 24 }}>{brushSize}</span>
+            </div>
+          </div>
+
+          <div style={{ fontSize: "0.74rem", opacity: 0.7 }}>
+            Brush paints the area to change. Eraser removes paint. Undo goes back one step. Clear removes all paint.
+          </div>
+
+          {constraints.backendType !== "openvino-npu" && (
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8rem", marginBottom: 4 }}>
+                <span>Edit strength</span>
+                <span>{Number(constraints.denoisingStrength ?? 0.7).toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min="0.1"
+                max="1"
+                step="0.05"
+                value={constraints.denoisingStrength}
+                onChange={(e) => setConstraints((prev) => ({ ...prev, denoisingStrength: parseFloat(e.target.value) }))}
+                disabled={isGenerating}
+                style={{ width: "100%" }}
+              />
+              <div style={{ fontSize: "0.72rem", color: "var(--md-sys-color-outline)", marginTop: 2 }}>
+                Lower keeps more of the painted area. Higher lets the model change it more.
+              </div>
+            </div>
+          )}
+
+          {editorNotice && (
+            <div style={{ fontSize: "0.82rem", color: "var(--md-sys-color-error)" }}>{editorNotice}</div>
+          )}
+
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <input
+              className="m3-input"
+              style={{ flex: 1 }}
+              value={editorPrompt}
+              onChange={(e) => setEditorPrompt(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") handleEditorEdit(); }}
+              placeholder="What should change? e.g. 'make it a red hat'"
+              disabled={isGenerating || !baseImage}
+            />
+            <button
+              type="button"
+              className="m3-btn m3-btn-filled"
+              style={{ height: 40, flexShrink: 0 }}
+              onClick={handleEditorEdit}
+              disabled={isGenerating || !baseImage || !String(editorPrompt || "").trim() || !activeModel}
+              title={!activeModel ? "Load an image model first" : "Edit the painted area"}
+            >
+              <Sparkles size={14} />
+              <span>{isGenerating ? "Editing..." : "Edit"}</span>
+            </button>
+          </div>
+          {!activeModel && (
+            <div style={{ fontSize: "0.75rem", color: "var(--md-sys-color-error)" }}>
+              Load an image model in Model Manager before you edit.
             </div>
           )}
         </div>
