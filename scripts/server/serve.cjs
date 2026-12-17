@@ -3480,6 +3480,27 @@ function requestJson(url, payload = null, timeoutMs = 120000) {
 }
 
 function proxyImageBackendRequest(req, res) {
+  const isGenerationRequest = req.method === "POST" && (
+    req.url.startsWith("/v1/images/generations") ||
+    req.url.startsWith("/sdapi/v1/img2img") ||
+    req.url.startsWith("/sdapi/v1/txt2img")
+  );
+  if (isGenerationRequest) {
+    generationState = {
+      ...generationState,
+      active: true,
+      phase: "encoding",
+      encoding: true,
+      step: 0,
+      steps: 0,
+      speed: "",
+      decoding: false,
+      decodeStep: 0,
+      decodeSteps: 0,
+      encodingProgress: 0,
+      samplingCompleted: false,
+    };
+  }
   const headers = { ...req.headers };
   delete headers.host;
   headers.host = `127.0.0.1:${PORT_BACKEND}`;
@@ -3509,22 +3530,17 @@ function proxyImageBackendRequest(req, res) {
     // Otherwise generationState.active stays true forever and every later
     // restart-backend call is refused with "Image generation is in progress".
     proxyRes.on("end", () => {
-      generationState.active = false;
-      generationState.decoding = false;
-      generationState.step = 0;
-      generationState.steps = 0;
-      generationState.speed = "";
+      resetGenerationState();
+      generationState.phase = "done";
     });
     proxyRes.on("aborted", () => {
-      generationState.active = false;
-      generationState.decoding = false;
+      resetGenerationState();
     });
     proxyRes.pipe(res);
   });
 
   proxyReq.on("error", (err) => {
-    generationState.active = false;
-    generationState.decoding = false;
+    resetGenerationState();
     json(res, 502, { ok: false, error: `Image backend is not reachable: ${err.message}` });
   });
   proxyReq.on("timeout", () => {
@@ -3923,14 +3939,22 @@ async function startOpenVinoWorker(settings = {}) {
       const progressMatch = line.match(/PROGRESS\s+(\d+)\/(\d+)\s+(.+)$/);
       if (progressMatch) {
         generationState.active = true;
+        generationState.phase = "sampling";
+        generationState.encoding = false;
+        generationState.decoding = false;
         generationState.step = Number(progressMatch[1]);
         generationState.steps = Number(progressMatch[2]);
         generationState.speed = progressMatch[3].trim();
-        generationState.decoding = false;
+        generationState.decodeStep = 0;
+        generationState.decodeSteps = 0;
       } else if (line.includes("DECODING") && generationState.active) {
-        generationState.step = generationState.steps;
+        generationState.phase = "decoding";
+        generationState.encoding = false;
         generationState.decoding = true;
+        generationState.step = generationState.steps;
         generationState.speed = "";
+        generationState.decodeStep = 0;
+        generationState.decodeSteps = 0;
       }
     }
   });
@@ -3968,7 +3992,20 @@ async function startOpenVinoWorker(settings = {}) {
 async function generateWithOpenVino(body) {
   if (!openvinoReady || !openvinoPort) throw new Error("OpenVINO NPU worker is not ready. Load an OpenVINO NPU model first.");
   const steps = Math.max(1, Math.min(8, Number(body.steps) || 4));
-  generationState = { active: true, step: 0, steps, speed: "", decoding: false };
+  generationState = {
+    ...generationState,
+    active: true,
+    phase: "encoding",
+    encoding: true,
+    step: 0,
+    steps,
+    speed: "",
+    decoding: false,
+    decodeStep: 0,
+    decodeSteps: 0,
+    encodingProgress: 0,
+    samplingCompleted: false,
+  };
   try {
     const result = await requestJson(`http://127.0.0.1:${openvinoPort}/generate`, {
       prompt: body.prompt,
@@ -4998,36 +5035,120 @@ async function startBackend(settings = {}) {
           total,
           speed: speedDesc,
         };
-      }
-      
-      if (cleanLine.includes("generate_image") || cleanLine.includes("generating image")) {
-        generationState.active = true;
-        generationState.step = 0;
-        generationState.steps = 0;
-        generationState.speed = "";
-        generationState.decoding = false;
-      }
-      
-      if (cleanLine.includes("decoding") && generationState.active) {
-        generationState.decoding = true;
-      }
-      
-      const match = cleanLine.match(/\|\s*[^|]*\s*\|\s*(\d+)\/(\d+)\s*-\s*([\d.]+\s*(?:it\/s|s\/it))/);
-      if (match) {
-        generationState.active = true;
-        if (!generationState.decoding) {
-          generationState.step = parseInt(match[1], 10);
-          generationState.steps = parseInt(match[2], 10);
-          generationState.speed = match[3].trim();
+        if (generationState.active && generationState.phase === "encoding") {
+          generationState.encodingProgress = Math.max(generationState.encodingProgress || 0, Math.min(100, progress));
+          generationState.speed = speedDesc;
         }
       }
-      
-      if (cleanLine.includes("generate_image completed")) {
-        generationState.active = false;
+
+      if (cleanLine.includes("generate_image completed") || cleanLine.includes("computing vae decode graph completed")) {
+        if (generationState.active) {
+          generationState.phase = "saving";
+          generationState.encoding = false;
+          generationState.decoding = false;
+          generationState.step = generationState.steps;
+          generationState.decodeStep = generationState.decodeSteps;
+          generationState.speed = "";
+        }
+      } else if (cleanLine.includes("generate_image") || cleanLine.includes("generating image")) {
+        generationState.active = true;
+        generationState.phase = "encoding";
+        generationState.encoding = true;
         generationState.step = 0;
         generationState.steps = 0;
         generationState.speed = "";
         generationState.decoding = false;
+        generationState.decodeStep = 0;
+        generationState.decodeSteps = 0;
+        generationState.encodingProgress = 0;
+        generationState.samplingCompleted = false;
+      }
+
+      const samplingStartedMatch = cleanLine.match(/sampling started:.*?steps=(\d+)/i);
+      if (samplingStartedMatch && generationState.active) {
+        generationState.steps = parseInt(samplingStartedMatch[1], 10);
+        generationState.phase = "encoding";
+        generationState.encoding = true;
+        generationState.decoding = false;
+        generationState.step = 0;
+        generationState.speed = "";
+        generationState.decodeStep = 0;
+        generationState.decodeSteps = 0;
+        generationState.samplingCompleted = false;
+      }
+
+      if (generationState.active && /loading\s+\d+\/\d+\s+tensors/i.test(cleanLine)) {
+        const isLoadingVae = /vae/i.test(cleanLine) || generationState.samplingCompleted;
+        if (isLoadingVae) {
+          generationState.phase = "decoding";
+          generationState.encoding = false;
+          generationState.decoding = true;
+          generationState.step = generationState.steps;
+          generationState.decodeStep = 0;
+          generationState.decodeSteps = 0;
+          generationState.speed = "";
+        } else {
+          generationState.phase = "encoding";
+          generationState.encoding = true;
+          generationState.decoding = false;
+          generationState.speed = "";
+        }
+      }
+
+      if (cleanLine.includes("sampling completed") && generationState.active) {
+        generationState.phase = "decoding";
+        generationState.encoding = false;
+        generationState.decoding = true;
+        generationState.step = generationState.steps;
+        generationState.decodeStep = 0;
+        generationState.decodeSteps = 0;
+        generationState.samplingCompleted = true;
+        generationState.speed = "";
+      }
+
+      if (/\bdecoding\b/i.test(cleanLine) && !cleanLine.includes("completed") && generationState.active) {
+        generationState.phase = "decoding";
+        generationState.encoding = false;
+        generationState.decoding = true;
+        generationState.step = generationState.steps;
+        generationState.speed = "";
+      }
+
+      if (/\bencoding\b/i.test(cleanLine) && generationState.active && !generationState.decoding && !generationState.samplingCompleted) {
+        generationState.phase = "encoding";
+        generationState.encoding = true;
+        generationState.decoding = false;
+      }
+
+      const match = cleanLine.match(/\|\s*[^|]*\s*\|\s*(\d+)\/(\d+)\s*-\s*([\d.]+\s*(?:it\/s|s\/it))/);
+      if (match) {
+        const current = parseInt(match[1], 10);
+        const total = parseInt(match[2], 10);
+        const speed = match[3].trim();
+        if (!generationState.active) {
+          generationState.active = true;
+          generationState.phase = "sampling";
+          generationState.encoding = false;
+          generationState.decoding = false;
+        }
+        const isDecodeBar = generationState.phase === "decoding" || generationState.decoding || generationState.samplingCompleted ||
+          (generationState.phase === "sampling" && generationState.steps > 0 && total !== generationState.steps && (generationState.step >= generationState.steps || total > generationState.steps));
+        if (isDecodeBar) {
+          generationState.phase = "decoding";
+          generationState.encoding = false;
+          generationState.decoding = true;
+          generationState.decodeStep = current;
+          generationState.decodeSteps = total;
+          generationState.speed = "";
+          if (generationState.steps > 0) generationState.step = generationState.steps;
+        } else {
+          generationState.phase = "sampling";
+          generationState.encoding = false;
+          generationState.decoding = false;
+          generationState.step = current;
+          generationState.steps = total;
+          generationState.speed = speed;
+        }
       }
     }
   });
@@ -5092,11 +5213,7 @@ async function startBackend(settings = {}) {
       }
     }
     backendLoadState.active = false;
-    generationState.active = false;
-    generationState.step = 0;
-    generationState.steps = 0;
-    generationState.speed = "";
-    generationState.decoding = false;
+    resetGenerationState();
 
     // Force a VRAM poll to update free memory space
     setTimeout(() => pollNvidiaVram(true), 1000);
@@ -5402,10 +5519,16 @@ function startImageBackendDownload(backendId, redirectCount = 0, redirectUrl = "
 // ── Generation State (Real-time progress parser) ─────────────────────────────
 let generationState = {
   active: false,
+  phase: "idle",
+  encoding: false,
   step: 0,
   steps: 0,
   speed: "",
   decoding: false,
+  decodeStep: 0,
+  decodeSteps: 0,
+  encodingProgress: 0,
+  samplingCompleted: false,
   backendMode: "",
   backendDevice: "",
 };
@@ -5413,10 +5536,16 @@ let generationState = {
 function resetGenerationState() {
   generationState = {
     active: false,
+    phase: "idle",
+    encoding: false,
     step: 0,
     steps: 0,
     speed: "",
     decoding: false,
+    decodeStep: 0,
+    decodeSteps: 0,
+    encodingProgress: 0,
+    samplingCompleted: false,
     backendMode: "",
     backendDevice: "",
   };

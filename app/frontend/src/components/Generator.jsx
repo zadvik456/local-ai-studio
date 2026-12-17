@@ -99,6 +99,9 @@ function Generator({
   const [restartLoadProgress, setRestartLoadProgress] = useState(null);
   const [errorMsg, setErrorMsg] = useState(null);
   const [isDecoding, setIsDecoding] = useState(false);
+  const [generationPhase, setGenerationPhase] = useState("idle");
+  const [decodeStep, setDecodeStep] = useState(0);
+  const [decodeSteps, setDecodeSteps] = useState(0);
   const [selectedGalleryIndexes, setSelectedGalleryIndexes] = useState([]);
   const [baseImage, setBaseImage] = useState(null);
   const [addPrompt, setAddPrompt] = useState("");
@@ -591,6 +594,9 @@ function Generator({
     hasRealGenerationStepRef.current = false;
     setIsCpuFallback(false);
     setIsDecoding(false);
+    setGenerationPhase("encoding");
+    setDecodeStep(0);
+    setDecodeSteps(0);
     setGenDuration(null);
     if (!options.editor) setOutputImage(null);
 
@@ -615,15 +621,11 @@ function Generator({
       try {
         const progress = await getGenerationProgress();
         if (progress && progress.active) {
-          const decoding = progress.decoding || false;
+          const phase = progress.phase || (progress.decoding ? "decoding" : (progress.encoding ? "encoding" : (progress.steps > 0 ? "sampling" : "encoding")));
+          const decoding = phase === "decoding";
+          setGenerationPhase(phase);
           setIsDecoding(decoding);
 
-          const decodeStep = progress.decodeStep || 0;
-          const decodeSteps = progress.decodeSteps || 0;
-          const step = decoding ? decodeStep : (progress.step || 0);
-          const steps = decoding ? decodeSteps : (progress.steps || constraints.steps || 20);
-          const speed = decoding ? (decodeSteps > 1 ? `decoding ${decodeStep}/${decodeSteps}` : "decoding") : (progress.speed || "");
-          const numericSpeed = parseFloat(speed);
           const backendMode = String(progress.backendMode || "").toLowerCase();
           const backendDevice = String(progress.backendDevice || "").toLowerCase();
           const isConfirmedGpuBackend = (
@@ -636,45 +638,48 @@ function Generator({
             backendDevice.includes("rocm")
           );
 
-          if (decoding || progress.steps > 0) {
-            hasRealGenerationStepRef.current = true;
-            setCurrentStep(step);
-          }
-          if (!decoding) {
-            setGenerationSpeed(speed);
-          } else {
-            setGenerationSpeed(speed);
-          }
-
-          // Calculate progress percentage
-          let progressPercent = 0;
-          if (decoding) {
-            if (decodeSteps > 1 && decodeStep > 0) {
-              // Multi-latent decode: show per-latent progress (90-99%)
-              progressPercent = 90 + Math.round((decodeStep / decodeSteps) * 9);
-            } else {
-              progressPercent = 95;
-            }
-          } else if (steps > 0) {
-            progressPercent = Math.round((step / steps) * 90); // 0-90% for sampling
-          }
-          progressPercent = Math.min(99, progressPercent);
-          if (decoding || progress.steps > 0) {
-            setGenerationProgress(progressPercent);
-          } else {
+          if (phase === "encoding") {
+            setCurrentStep(0);
+            setDecodeStep(0);
+            setDecodeSteps(0);
+            setGenerationSpeed(progress.speed || "");
+            const enc = Number(progress.encodingProgress);
+            const progressPercent = Number.isFinite(enc) && enc > 0 ? Math.min(10, Math.round(enc / 10)) : 2;
             setGenerationProgress((prev) => Math.max(prev, progressPercent));
-          }
-
-          // Calculate remaining time
-          let remaining = 0;
-          if (decoding) {
-            // VAE decode is typically fast (1-5s), estimate based on decode progress
-            if (decodeSteps > 1 && decodeStep > 0) {
-              remaining = Math.max(1, (decodeSteps - decodeStep) * 2);
-            } else {
-              remaining = 2;
-            }
+            setEstimatedLeftTime(0);
+          } else if (phase === "decoding") {
+            hasRealGenerationStepRef.current = true;
+            const dStep = Number(progress.decodeStep) || 0;
+            const dSteps = Number(progress.decodeSteps) || 0;
+            setDecodeStep(dStep);
+            setDecodeSteps(dSteps);
+            setCurrentStep(Number(progress.steps) || constraints.steps);
+            setGenerationSpeed(dSteps > 1 ? `decoding ${dStep}/${dSteps}` : "decoding");
+            const progressPercent = dSteps > 1 && dStep > 0
+              ? Math.min(99, 90 + Math.round((dStep / dSteps) * 9))
+              : 90;
+            setGenerationProgress((prev) => Math.max(prev, progressPercent));
+            const remaining = dSteps > 1 && dStep > 0 ? Math.max(1, (dSteps - dStep) * 2) : 2;
+            setEstimatedLeftTime(remaining);
+          } else if (phase === "saving") {
+            hasRealGenerationStepRef.current = true;
+            setCurrentStep(Number(progress.steps) || constraints.steps);
+            setGenerationSpeed("");
+            setGenerationProgress(100);
+            setEstimatedLeftTime(0);
           } else {
+            hasRealGenerationStepRef.current = true;
+            const step = Number(progress.step) || 0;
+            const steps = Number(progress.steps) || constraints.steps || 20;
+            const speed = progress.speed || "";
+            setCurrentStep(step);
+            setDecodeStep(0);
+            setDecodeSteps(0);
+            setGenerationSpeed(speed);
+            const progressPercent = steps > 0 ? Math.min(90, 10 + Math.round((step / steps) * 80)) : 10;
+            setGenerationProgress((prev) => Math.max(prev, progressPercent));
+            const numericSpeed = parseFloat(speed);
+            let remaining = 0;
             if (!isNaN(numericSpeed) && numericSpeed > 0) {
               const remainingSteps = Math.max(0, steps - step);
               if (speed.includes("it/s")) {
@@ -686,10 +691,13 @@ function Generator({
               const activeStepTime = gpuSelected ? baseGpuStepTime : baseCpuStepTime;
               remaining = Math.max(0, (steps - step) * activeStepTime);
             }
+            setEstimatedLeftTime(Math.round(remaining));
           }
 
           // Detect CPU fallback / slow generation if GPU was requested but it runs slow
           if (gpuSelected && !cpuFallbackDetected && !isConfirmedGpuBackend) {
+            const speed = phase === "sampling" ? (progress.speed || "") : "";
+            const numericSpeed = parseFloat(speed);
             const isSlowItS = speed.includes("it/s") && numericSpeed < 0.2;
             const isSlowSIt = speed.includes("s/it") && numericSpeed > 5.0;
             if (isSlowItS || isSlowSIt) {
@@ -697,12 +705,10 @@ function Generator({
               setIsCpuFallback(true);
             }
           }
-
-          setEstimatedLeftTime(Math.round(remaining));
         } else {
-          // Creep up slowly while loading the model/preparing
-          setGenerationProgress((prev) => Math.min(15, prev + 1));
-          setEstimatedLeftTime((prev) => Math.max(1, prev - 1));
+          // Keep the last real progress. Do not creep or reset while the
+          // backend is finishing the response or saving the image.
+          setEstimatedLeftTime((prev) => Math.max(0, prev - 1));
         }
       } catch (e) {
         console.warn("Failed to get generation progress, running simulation fallback:", e);
@@ -772,6 +778,7 @@ function Generator({
       );
 
       if (timerRef.current) clearInterval(timerRef.current);
+      setGenerationPhase("saving");
       setGenerationProgress(100);
       setCurrentStep(constraints.steps);
       setEstimatedLeftTime(0);
@@ -830,6 +837,7 @@ function Generator({
       return null;
     } finally {
       setIsGenerating(false);
+      setGenerationPhase("idle");
       abortControllerRef.current = null;
     }
   };
@@ -1072,6 +1080,9 @@ function Generator({
         setCurrentStep(0);
         setGenerationSpeed("");
         setIsDecoding(false);
+        setGenerationPhase("idle");
+        setDecodeStep(0);
+        setDecodeSteps(0);
         hasRealGenerationStepRef.current = false;
 
         if (activeModel) {
@@ -1490,7 +1501,13 @@ await startServer(activeModel, constraints);
                       <>
                         <div className="progress-spinner"></div>
                         <div className="progress-text" style={{ fontSize: "1.1rem", fontWeight: 700 }}>
-                          {isDecoding ? "Decoding Latents..." : "Generating Locally..."}
+                          {generationPhase === "encoding"
+                            ? "Encoding..."
+                            : generationPhase === "decoding"
+                              ? "Decoding Latents..."
+                              : generationPhase === "saving"
+                                ? "Saving Image..."
+                                : "Generating Locally..."}
                         </div>
                         
                         {isCpuFallback && (
@@ -1501,10 +1518,18 @@ await startServer(activeModel, constraints);
 
                         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", width: "80%", margin: "8px 0 0 0", fontSize: "0.85rem", opacity: 0.9 }}>
                           <div style={{ textAlign: "left" }}>
-                            <strong>Step:</strong> {currentStep} / {constraints.steps} ({Math.max(0, constraints.steps - currentStep)} left)
+                            {generationPhase === "encoding" ? (
+                              <><strong>Phase:</strong> Encoding prompt &amp; model</>
+                            ) : generationPhase === "decoding" ? (
+                              <><strong>Decode:</strong> {decodeSteps > 0 ? `${decodeStep} / ${decodeSteps}` : "Preparing VAE"}</>
+                            ) : generationPhase === "saving" ? (
+                              <><strong>Status:</strong> Saving image to USB</>
+                            ) : (
+                              <><strong>Step:</strong> {currentStep} / {constraints.steps} ({Math.max(0, constraints.steps - currentStep)} left)</>
+                            )}
                           </div>
                           <div style={{ textAlign: "right" }}>
-                            <strong>Elapsed:</strong> {elapsedTime}s{generationSpeed && ` (${generationSpeed === "decoding" ? "decoding" : generationSpeed})`}
+                            <strong>Elapsed:</strong> {elapsedTime}s{generationSpeed && ` (${generationSpeed})`}
                           </div>
                         </div>
 
@@ -1518,7 +1543,13 @@ await startServer(activeModel, constraints);
                         <div style={{ fontSize: "0.85rem", opacity: 0.8, display: "flex", gap: "8px", alignItems: "center" }}>
                           <span>Progress: {generationProgress}%</span>
                           <span>•</span>
-                          <span>Est. remaining: {estimatedLeftTime}s</span>
+                          {generationPhase === "encoding" ? (
+                            <span>Preparing model and prompt</span>
+                          ) : generationPhase === "saving" ? (
+                            <span>Finishing</span>
+                          ) : (
+                            <span>Est. remaining: {estimatedLeftTime}s</span>
+                          )}
                         </div>
 
                         <button 
