@@ -3499,6 +3499,7 @@ function proxyImageBackendRequest(req, res) {
       decodeSteps: 0,
       encodingProgress: 0,
       samplingCompleted: false,
+      samplingStarted: false,
     };
   }
   const headers = { ...req.headers };
@@ -4005,6 +4006,7 @@ async function generateWithOpenVino(body) {
     decodeSteps: 0,
     encodingProgress: 0,
     samplingCompleted: false,
+    samplingStarted: false,
   };
   try {
     const result = await requestJson(`http://127.0.0.1:${openvinoPort}/generate`, {
@@ -5062,10 +5064,12 @@ async function startBackend(settings = {}) {
         generationState.decodeSteps = 0;
         generationState.encodingProgress = 0;
         generationState.samplingCompleted = false;
+        generationState.samplingStarted = false;
       }
 
       const samplingStartedMatch = cleanLine.match(/sampling started:.*?steps=(\d+)/i);
       if (samplingStartedMatch && generationState.active) {
+        generationState.samplingStarted = true;
         generationState.steps = parseInt(samplingStartedMatch[1], 10);
         generationState.phase = "encoding";
         generationState.encoding = true;
@@ -5078,7 +5082,8 @@ async function startBackend(settings = {}) {
       }
 
       if (generationState.active && /loading\s+\d+\/\d+\s+tensors/i.test(cleanLine)) {
-        const isLoadingVae = /vae/i.test(cleanLine) || generationState.samplingCompleted;
+        // Before sampling this is the init-image VAE encode (img2img/inpaint), not decoding.
+        const isLoadingVae = generationState.samplingCompleted;
         if (isLoadingVae) {
           generationState.phase = "decoding";
           generationState.encoding = false;
@@ -5096,6 +5101,7 @@ async function startBackend(settings = {}) {
       }
 
       if (cleanLine.includes("sampling completed") && generationState.active) {
+        generationState.samplingStarted = true;
         generationState.phase = "decoding";
         generationState.encoding = false;
         generationState.decoding = true;
@@ -5131,9 +5137,18 @@ async function startBackend(settings = {}) {
           generationState.encoding = false;
           generationState.decoding = false;
         }
+        const isEncodeBar = !generationState.samplingStarted && !generationState.samplingCompleted && !generationState.decoding && generationState.phase !== "decoding";
         const isDecodeBar = generationState.phase === "decoding" || generationState.decoding || generationState.samplingCompleted ||
           (generationState.phase === "sampling" && generationState.steps > 0 && total !== generationState.steps && (generationState.step >= generationState.steps || total > generationState.steps));
-        if (isDecodeBar) {
+        if (isEncodeBar) {
+          generationState.phase = "encoding";
+          generationState.encoding = true;
+          generationState.decoding = false;
+          generationState.step = 0;
+          const pct = total > 0 ? Math.round((current / total) * 100) : 0;
+          generationState.encodingProgress = Math.max(generationState.encodingProgress || 0, Math.min(99, pct));
+          generationState.speed = speed;
+        } else if (isDecodeBar) {
           generationState.phase = "decoding";
           generationState.encoding = false;
           generationState.decoding = true;
@@ -5546,6 +5561,7 @@ function resetGenerationState() {
     decodeSteps: 0,
     encodingProgress: 0,
     samplingCompleted: false,
+    samplingStarted: false,
     backendMode: "",
     backendDevice: "",
   };

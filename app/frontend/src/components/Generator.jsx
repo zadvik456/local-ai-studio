@@ -102,6 +102,7 @@ function Generator({
   const [generationPhase, setGenerationPhase] = useState("idle");
   const [decodeStep, setDecodeStep] = useState(0);
   const [decodeSteps, setDecodeSteps] = useState(0);
+  const [activeSteps, setActiveSteps] = useState(0);
   const [selectedGalleryIndexes, setSelectedGalleryIndexes] = useState([]);
   const [baseImage, setBaseImage] = useState(null);
   const [addPrompt, setAddPrompt] = useState("");
@@ -597,6 +598,7 @@ function Generator({
     setGenerationPhase("encoding");
     setDecodeStep(0);
     setDecodeSteps(0);
+    setActiveSteps(0);
     setGenDuration(null);
     if (!options.editor) setOutputImage(null);
 
@@ -653,6 +655,7 @@ function Generator({
             const dSteps = Number(progress.decodeSteps) || 0;
             setDecodeStep(dStep);
             setDecodeSteps(dSteps);
+            setActiveSteps(Number(progress.steps) || constraints.steps);
             setCurrentStep(Number(progress.steps) || constraints.steps);
             setGenerationSpeed(dSteps > 1 ? `decoding ${dStep}/${dSteps}` : "decoding");
             const progressPercent = dSteps > 1 && dStep > 0
@@ -663,6 +666,7 @@ function Generator({
             setEstimatedLeftTime(remaining);
           } else if (phase === "saving") {
             hasRealGenerationStepRef.current = true;
+            setActiveSteps(Number(progress.steps) || constraints.steps);
             setCurrentStep(Number(progress.steps) || constraints.steps);
             setGenerationSpeed("");
             setGenerationProgress(100);
@@ -672,6 +676,7 @@ function Generator({
             const step = Number(progress.step) || 0;
             const steps = Number(progress.steps) || constraints.steps || 20;
             const speed = progress.speed || "";
+            setActiveSteps(steps);
             setCurrentStep(step);
             setDecodeStep(0);
             setDecodeSteps(0);
@@ -1525,7 +1530,7 @@ await startServer(activeModel, constraints);
                             ) : generationPhase === "saving" ? (
                               <><strong>Status:</strong> Saving image to USB</>
                             ) : (
-                              <><strong>Step:</strong> {currentStep} / {constraints.steps} ({Math.max(0, constraints.steps - currentStep)} left)</>
+                              <><strong>Step:</strong> {currentStep} / {activeSteps || constraints.steps} ({Math.max(0, (activeSteps || constraints.steps) - currentStep)} left)</>
                             )}
                           </div>
                           <div style={{ textAlign: "right" }}>
