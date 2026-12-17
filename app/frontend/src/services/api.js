@@ -364,7 +364,9 @@ export async function startServer(modelPath, constraints) {
         vae_tiling: constraints.vaeTiling !== false,
         vae_on_cpu: constraints.vaeOnCpu === true,
         flash_attn: constraints.useFlashAttn !== false,
-        diffusion_model: constraints.diffusionModel === true || !!existingCompanions.diffusion_model,
+        diffusion_model: constraints.diffusionModel !== undefined
+          ? constraints.diffusionModel === true
+          : !!existingCompanions.diffusion_model,
         vae: constraints.vae || existingCompanions.vae || null,
         clip_l: constraints.clipL || existingCompanions.clip_l || null,
         clip_g: constraints.clipG || existingCompanions.clip_g || null,

@@ -747,6 +747,17 @@ function App() {
           backendType: "openvino-npu",
           useGpu: true,
         }));
+      } else if (name.includes("ideogram")) {
+        setConstraints((prev) => ({
+          ...prev,
+          steps: 12,
+          standardSteps: 12,
+          cfgScale: 1.0,
+          width: 1024,
+          height: 1024,
+          sampler: "euler",
+          scheduler: "logit_normal",
+        }));
       } else if (name.includes("flux") || name.includes("schnell")) {
         setConstraints((prev) => ({
           ...prev,

@@ -626,10 +626,36 @@ function ModelManager(props) {
     setNotice("");
     try {
       const payload = { ...constraints };
+      // Multi-file models load the main file as a standalone diffusion model
+      // (sd.cpp --diffusion-model) with the selected companion files.
+      payload.diffusionModel = Boolean(multiFileEnabled);
       if (multiFileEnabled) {
         for (const field of COMPANION_FIELDS) {
           payload[field.key] = companions[field.key] || null;
         }
+      }
+      // Ideogram 4.6 runs best with these values; send them with the load so
+      // the backend starts with the right defaults instead of restarting later.
+      if (String(selectedModel).toLowerCase().includes("ideogram")) {
+        Object.assign(payload, {
+          steps: 12,
+          standardSteps: 12,
+          cfgScale: 1.0,
+          sampler: "euler",
+          scheduler: "logit_normal",
+          width: 1024,
+          height: 1024,
+        });
+        setConstraints?.((prev) => ({
+          ...prev,
+          steps: 12,
+          standardSteps: 12,
+          cfgScale: 1.0,
+          sampler: "euler",
+          scheduler: "logit_normal",
+          width: 1024,
+          height: 1024,
+        }));
       }
       await startServer(selectedModel, payload);
       setActiveModel?.(selectedModel);
